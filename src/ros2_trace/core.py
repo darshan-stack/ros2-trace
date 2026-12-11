@@ -1,0 +1,398 @@
+"""Core operations for the local-first ROS 2 trace workflow."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+MANIFEST_NAME = "run.json"
+
+
+class TraceError(RuntimeError):
+    """An expected user-facing error in a ros2-trace operation."""
+
+
+def utc_now() -> str:
+    """Return an ISO-8601 UTC timestamp with a Z suffix."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically so an interrupted process cannot leave a partial manifest."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, path)
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def load_manifest(run_dir: Path) -> dict[str, Any]:
+    manifest_path = run_dir / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise TraceError(f"No {MANIFEST_NAME} found in {run_dir}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise TraceError(f"Cannot read run manifest {manifest_path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        raise TraceError(f"Unsupported or invalid manifest schema in {manifest_path}")
+    required = {"run_id", "status", "started_at", "recording", "bag_path"}
+    missing = sorted(required - data.keys())
+    if missing:
+        raise TraceError(f"Run manifest is missing required fields: {', '.join(missing)}")
+    return data
+
+
+def _validated_topics(topics: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in topics:
+        topic = item.strip()
+        if not topic:
+            continue
+        if topic.startswith("-") or any(ch.isspace() for ch in topic):
+            raise TraceError(f"Invalid topic name: {topic!r}")
+        if topic not in seen:
+            cleaned.append(topic)
+            seen.add(topic)
+    return cleaned
+
+
+def read_topics_file(path: Path) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise TraceError(f"Cannot read topics file {path}: {exc}") from exc
+    topics = [line.split("#", 1)[0].strip() for line in lines]
+    topics = _validated_topics(topics)
+    if not topics:
+        raise TraceError(f"Topics file {path} contains no topics")
+    return topics
+
+
+def build_record_command(
+    bag_dir: Path,
+    topics: Sequence[str],
+    all_topics: bool,
+    use_sim_time: bool = False,
+    qos_overrides: Path | None = None,
+    storage_config: Path | None = None,
+) -> list[str]:
+    if all_topics == bool(topics):
+        raise TraceError("Choose exactly one of explicit topics or --all")
+    command = ["ros2", "bag", "record", "--storage", "mcap", "--output", str(bag_dir)]
+    if all_topics:
+        command.append("--all")
+    else:
+        command.extend(["--topics", *_validated_topics(topics)])
+    if use_sim_time:
+        command.append("--use-sim-time")
+    if qos_overrides:
+        command.extend(["--qos-profile-overrides-path", str(qos_overrides)])
+    if storage_config:
+        command.extend(["--storage-config-file", str(storage_config)])
+    return command
+
+
+def _artifact_inventory(bag_dir: Path, run_dir: Path) -> list[dict[str, Any]]:
+    artifacts: list[dict[str, Any]] = []
+    if not bag_dir.exists():
+        return artifacts
+    for path in sorted(bag_dir.rglob("*")):
+        if path.is_file() and (path.suffix.lower() == ".mcap" or path.name == "metadata.yaml"):
+            artifacts.append(
+                {
+                    "path": path.relative_to(run_dir).as_posix(),
+                    "size_bytes": path.stat().st_size,
+                    "kind": "mcap" if path.suffix.lower() == ".mcap" else "rosbag2_metadata",
+                }
+            )
+    return artifacts
+
+
+def _signal_process(process: subprocess.Popen[bytes], timeout: float = 10.0) -> int:
+    """Ask rosbag2 to flush and close, then force-stop only after a bounded wait."""
+    if process.poll() is not None:
+        return int(process.returncode or 0)
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGINT)
+        else:
+            process.send_signal(signal.SIGINT)
+    except ProcessLookupError:
+        pass
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            return process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return process.wait()
+
+
+def record_run(
+    output: Path,
+    topics: Sequence[str],
+    all_topics: bool,
+    use_sim_time: bool = False,
+    duration: float | None = None,
+    qos_overrides: Path | None = None,
+    storage_config: Path | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Record a ROS 2 run and leave an immutable run directory plus manifest."""
+    topics = _validated_topics(topics)
+    if all_topics == bool(topics):
+        raise TraceError("Choose exactly one of explicit topics or --all")
+    if duration is not None and duration <= 0:
+        raise TraceError("--duration must be greater than zero")
+    for optional_file, label in (
+        (qos_overrides, "QoS overrides"),
+        (storage_config, "storage config"),
+    ):
+        if optional_file is not None and not optional_file.is_file():
+            raise TraceError(f"{label} file does not exist: {optional_file}")
+
+    run_dir = output.expanduser().resolve()
+    if run_dir.exists():
+        raise TraceError(f"Output already exists; refusing to overwrite: {run_dir}")
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir()
+    bag_dir = run_dir / "bag"
+    command = build_record_command(
+        bag_dir, topics, all_topics, use_sim_time, qos_overrides, storage_config
+    )
+    started_at = utc_now()
+    start_clock = time.monotonic()
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_dir.name,
+        "status": "recording",
+        "started_at": started_at,
+        "finished_at": None,
+        "elapsed_seconds": None,
+        "stop_reason": None,
+        "return_code": None,
+        "storage_id": "mcap",
+        "bag_path": "bag",
+        "recording": {
+            "topics": topics,
+            "all_topics": all_topics,
+            "use_sim_time": use_sim_time,
+            "requested_duration_seconds": duration,
+            "qos_overrides_file": str(qos_overrides.resolve()) if qos_overrides else None,
+            "storage_config_file": str(storage_config.resolve()) if storage_config else None,
+        },
+        "command": command,
+        "artifacts": [],
+    }
+    manifest_path = run_dir / MANIFEST_NAME
+    atomic_write_json(manifest_path, manifest)
+    return_code = 1
+    stop_reason = "startup_error"
+    interrupted = False
+    log_path = run_dir / "record.log"
+
+    try:
+        with log_path.open("wb") as log_stream:
+            process = subprocess.Popen(
+                command,
+                stdout=log_stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+            )
+            stop_reason = "process_exit"
+            try:
+                if duration is None:
+                    return_code = process.wait()
+                else:
+                    try:
+                        return_code = process.wait(timeout=duration)
+                    except subprocess.TimeoutExpired:
+                        stop_reason = "duration_reached"
+                        return_code = _signal_process(process)
+            except KeyboardInterrupt:
+                interrupted = True
+                stop_reason = "user_interrupt"
+                return_code = _signal_process(process)
+    except OSError as exc:
+        with log_path.open("a", encoding="utf-8") as log_stream:
+            log_stream.write(f"Unable to start ROS 2 recording: {exc}\n")
+
+    elapsed = round(time.monotonic() - start_clock, 3)
+    artifacts = _artifact_inventory(bag_dir, run_dir)
+    bag_ready = any(item["kind"] == "rosbag2_metadata" for item in artifacts) and any(
+        item["kind"] == "mcap" for item in artifacts
+    )
+    requested_stop = interrupted or stop_reason == "duration_reached"
+    acceptable_exit = return_code == 0 or (requested_stop and return_code in (-signal.SIGINT, 130))
+    status = "complete" if bag_ready and acceptable_exit else "failed"
+    manifest.update(
+        {
+            "status": status,
+            "finished_at": utc_now(),
+            "elapsed_seconds": elapsed,
+            "stop_reason": stop_reason,
+            "return_code": return_code,
+            "artifacts": artifacts,
+        }
+    )
+    atomic_write_json(manifest_path, manifest)
+    return manifest, (0 if status == "complete" else (return_code or 1))
+
+
+def resolve_bag_path(path: Path) -> Path:
+    """Resolve a run folder or rosbag2 bag folder to its underlying bag URI."""
+    path = path.expanduser().resolve()
+    if path.is_file() and path.name == MANIFEST_NAME:
+        path = path.parent
+    if path.is_dir() and (path / MANIFEST_NAME).is_file():
+        manifest = load_manifest(path)
+        bag_path = (path / manifest["bag_path"]).resolve()
+        try:
+            bag_path.relative_to(path)
+        except ValueError as exc:
+            raise TraceError("Manifest bag path points outside the run directory") from exc
+        if not bag_path.is_dir():
+            raise TraceError(f"Bag directory does not exist: {bag_path}")
+        return bag_path
+    if path.is_dir() and (path / "metadata.yaml").is_file():
+        return path
+    raise TraceError(f"Expected a ros2-trace run directory or rosbag2 bag directory: {path}")
+
+
+def mcap_files(path: Path) -> list[Path]:
+    path = path.expanduser().resolve()
+    if path.is_file() and path.suffix.lower() == ".mcap":
+        return [path]
+    bag_dir = resolve_bag_path(path)
+    files = sorted(file for file in bag_dir.rglob("*.mcap") if file.is_file())
+    if not files:
+        raise TraceError(f"No MCAP files found under {bag_dir}")
+    return files
+
+
+def replay(path: Path, rate: float = 1.0, loop: bool = False) -> int:
+    if rate <= 0:
+        raise TraceError("Playback rate must be greater than zero")
+    bag_dir = resolve_bag_path(path)
+    if not shutil.which("ros2"):
+        raise TraceError("ROS 2 CLI ('ros2') is not on PATH. Source your ROS 2 setup.bash first.")
+    command = ["ros2", "bag", "play", str(bag_dir), "--rate", str(rate)]
+    if loop:
+        command.append("--loop")
+    return subprocess.run(command, check=False).returncode
+
+
+def open_viewer(path: Path) -> int:
+    files = mcap_files(path)
+    viewer = shutil.which("rerun")
+    if not viewer:
+        raise TraceError("Rerun is not on PATH. Install it with 'pip install rerun-sdk'.")
+    command = [viewer, *(str(file) for file in files)]
+    return subprocess.run(command, check=False).returncode
+
+
+def inspect_run(path: Path) -> dict[str, Any]:
+    path = path.expanduser().resolve()
+    if path.is_file() and path.suffix.lower() == ".mcap":
+        return {
+            "kind": "mcap_file",
+            "path": str(path),
+            "size_bytes": path.stat().st_size,
+            "viewer_command": ["rerun", str(path)],
+        }
+    if path.is_dir() and (path / MANIFEST_NAME).is_file():
+        manifest = load_manifest(path)
+        manifest["run_directory"] = str(path)
+        return manifest
+    if path.is_dir() and (path / "metadata.yaml").is_file():
+        ros2 = shutil.which("ros2")
+        if not ros2:
+            raise TraceError("This bag has no ros2-trace manifest and ROS 2 CLI is not on PATH")
+        result = subprocess.run(
+            [ros2, "bag", "info", str(path)], capture_output=True, check=False, text=True
+        )
+        if result.returncode:
+            raise TraceError(f"ros2 bag info exited with status {result.returncode}")
+        return {
+            "kind": "rosbag2_directory",
+            "path": str(path),
+            "rosbag_info": result.stdout.strip(),
+        }
+    raise TraceError(f"No run manifest, rosbag2 bag, or MCAP file found at {path}")
+
+
+def compare_runs(left_path: Path, right_path: Path) -> dict[str, Any]:
+    left_dir = left_path.expanduser().resolve()
+    right_dir = right_path.expanduser().resolve()
+    left = load_manifest(left_dir)
+    right = load_manifest(right_dir)
+    left_topics = set(left["recording"].get("topics", []))
+    right_topics = set(right["recording"].get("topics", []))
+    left_bytes = sum(item.get("size_bytes", 0) for item in left.get("artifacts", []))
+    right_bytes = sum(item.get("size_bytes", 0) for item in right.get("artifacts", []))
+    return {
+        "left": {"run_id": left["run_id"], "status": left["status"]},
+        "right": {"run_id": right["run_id"], "status": right["status"]},
+        "same_topics": left_topics == right_topics,
+        "same_topic_selection_mode": left["recording"].get("all_topics")
+        == right["recording"].get("all_topics"),
+        "left_only_topics": sorted(left_topics - right_topics),
+        "right_only_topics": sorted(right_topics - left_topics),
+        "same_storage_id": left.get("storage_id") == right.get("storage_id"),
+        "same_sim_time_setting": left["recording"].get("use_sim_time")
+        == right["recording"].get("use_sim_time"),
+        "left_artifact_bytes": left_bytes,
+        "right_artifact_bytes": right_bytes,
+        "artifact_size_delta_bytes_right_minus_left": right_bytes - left_bytes,
+        "note": (
+            "This compares capture metadata and file sizes; it does not compare robot behavior "
+            "or sensor values."
+        ),
+    }
+
+
+def check_environment() -> dict[str, Any]:
+    ros2 = shutil.which("ros2")
+    rerun = shutil.which("rerun")
+    mcap = shutil.which("mcap")
+    report: dict[str, Any] = {
+        "ros2_cli": {"available": ros2 is not None, "path": ros2},
+        "rerun_viewer": {"available": rerun is not None, "path": rerun},
+        "mcap_cli": {"available": mcap is not None, "path": mcap},
+        "mcap_storage_plugin": "not probed; install ros-$ROS_DISTRO-rosbag2-storage-mcap",
+    }
+    if ros2:
+        result = subprocess.run(
+            [ros2, "bag", "--help"], capture_output=True, text=True, check=False
+        )
+        report["rosbag2_cli"] = {
+            "available": result.returncode == 0,
+            "return_code": result.returncode,
+            "detail": (result.stdout or result.stderr).splitlines()[:2],
+        }
+    else:
+        report["rosbag2_cli"] = {"available": False, "detail": ["ros2 not found on PATH"]}
+    return report

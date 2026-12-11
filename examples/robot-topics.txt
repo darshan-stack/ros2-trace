@@ -1,0 +1,14 @@
+# Starter topics for a mobile robot. Remove or replace names not used by your robot.
+# Camera and perception inputs
+/camera/image_raw
+/camera/camera_info
+
+# Robot state and transforms
+/tf
+/tf_static
+/odom
+/joint_states
+
+# Commands and health signals
+/cmd_vel
+/diagnostics
