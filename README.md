@@ -12,6 +12,8 @@ This is an early, single-machine developer tool. It does not upload recordings, 
 - Replays the bag into the currently active ROS 2 graph.
 - Opens MCAP segments in [Rerun](https://rerun.io/) for synchronized visualization.
 - Compares run metadata and recording sizes. This is metadata comparison only, not a signal-level or task-quality comparison.
+- Optionally samples Linux host CPU, memory, free disk, and thermal-zone values to a timestamped JSONL sidecar.
+- Accepts low-volume inference events with model ID, latency, status, and an optional input timestamp.
 
 ## Requirements
 
@@ -49,6 +51,7 @@ Record only the topics needed to reconstruct a run. The `examples/robot-topics.t
 ros2-trace record \
   --output runs/pick-001 \
   --topics-file examples/robot-topics.txt \
+  --host-telemetry --telemetry-interval 1 \
   --duration 30
 ```
 
@@ -73,6 +76,18 @@ ros2-trace inspect runs/pick-001
 ros2-trace view runs/pick-001
 ros2-trace replay runs/pick-001 --rate 1.0
 ```
+
+While the run is recording, an inference process can append a low-volume event:
+
+```bash
+ros2-trace event runs/pick-001 \
+  --model detector-v3 \
+  --latency-ms 12.4 \
+  --status success \
+  --input-timestamp-ns 1730000000000000000
+```
+
+Events go to `inference-events.jsonl`. The event timestamp is host wall-clock time; `--input-timestamp-ns` is preserved as supplied and is not assumed to share that clock. This command starts a process for each event, so use it for summaries or low-rate events, not per-frame telemetry. The sidecar is not yet overlaid in Rerun.
 
 To compare the capture setup and file sizes of two runs:
 
@@ -103,6 +118,7 @@ Keep the message's sensor timestamp (commonly `header.stamp`) distinct from bag 
 | `ros2-trace view PATH` | Open MCAP file(s) using `rerun`. |
 | `ros2-trace replay PATH` | Play a run or bag into the sourced ROS 2 graph. |
 | `ros2-trace compare LEFT RIGHT` | Compare capture metadata and artifact byte sizes. |
+| `ros2-trace event RUN ...` | Append one low-volume inference event while the run is recording. |
 
 Options and exact syntax are available with `ros2-trace --help` and `ros2-trace COMMAND --help`.
 
@@ -126,7 +142,7 @@ The automated CLI smoke test uses a fake `ros2` executable, so it can validate c
 
 ## Safety and privacy
 
-Recordings stay on the local machine. The program invokes `ros2` and `rerun` with argument arrays, not a shell command. `record` refuses to reuse an existing output directory. `--all` is opt-in because recording every topic can consume disk quickly. Replay publishes recorded messages onto the active ROS graph; isolate the target system or use a simulator if replay could trigger actuators.
+Recordings stay on the local machine. Host provenance includes OS, machine architecture, Python version, and available ROS distribution, RMW, and ROS domain ID values; it does not record the hostname. Host telemetry is system-wide, best-effort, and not a per-process or calibrated hardware-health measurement. The program invokes `ros2` and `rerun` with argument arrays, not a shell command. `record` refuses to reuse an existing output directory. `--all` is opt-in because recording every topic can consume disk quickly. Replay publishes recorded messages onto the active ROS graph; isolate the target system or use a simulator if replay could trigger actuators.
 
 ## License
 

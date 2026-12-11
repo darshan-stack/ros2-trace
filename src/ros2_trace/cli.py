@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .core import (
     TraceError,
+    append_inference_event,
     check_environment,
     compare_runs,
     inspect_run,
@@ -26,6 +27,16 @@ def _positive_float(value: str) -> float:
         raise argparse.ArgumentTypeError("must be a number") from exc
     if number <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def _nonnegative_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be zero or greater")
     return number
 
 
@@ -54,6 +65,17 @@ def _record_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParse
     record.add_argument("--qos-overrides", type=Path, help="rosbag2 QoS override YAML file")
     record.add_argument(
         "--storage-config", type=Path, help="rosbag2 MCAP storage configuration YAML"
+    )
+    record.add_argument(
+        "--host-telemetry",
+        action="store_true",
+        help="sample Linux CPU, memory, disk, and thermal metrics to a JSONL sidecar",
+    )
+    record.add_argument(
+        "--telemetry-interval",
+        type=_positive_float,
+        default=1.0,
+        help="host telemetry sampling interval in seconds (0.1 to 3600)",
     )
 
 
@@ -85,6 +107,19 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
 
+    event = subparsers.add_parser(
+        "event", help="append one inference event to an active run (not for per-frame logging)"
+    )
+    event.add_argument("run", type=Path, help="active ros2-trace run directory")
+    event.add_argument("--model", required=True, help="stable model ID or version label")
+    event.add_argument("--latency-ms", required=True, type=_nonnegative_float)
+    event.add_argument(
+        "--input-timestamp-ns", type=int, help="input message timestamp in nanoseconds"
+    )
+    event.add_argument(
+        "--status", choices=["success", "failure", "timeout"], default="success"
+    )
+
     subparsers.add_parser("doctor", help="check ROS 2, rosbag2, MCAP CLI, and Rerun availability")
     return parser
 
@@ -111,6 +146,7 @@ def _record(args: argparse.Namespace) -> int:
         duration=args.duration,
         qos_overrides=qos_path,
         storage_config=storage_path,
+        host_telemetry_interval=args.telemetry_interval if args.host_telemetry else None,
     )
     print(f"Run {manifest['run_id']}: {manifest['status']}")
     print(f"Directory: {args.output.expanduser().resolve()}")
@@ -141,6 +177,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "compare":
             print(json.dumps(compare_runs(args.baseline, args.candidate), indent=2, sort_keys=True))
+            return 0
+        if args.command == "event":
+            event = append_inference_event(
+                args.run,
+                model_id=args.model,
+                latency_ms=args.latency_ms,
+                status=args.status,
+                input_timestamp_ns=args.input_timestamp_ns,
+            )
+            print(json.dumps(event, indent=2, sort_keys=True))
             return 0
         if args.command == "doctor":
             result = check_environment()

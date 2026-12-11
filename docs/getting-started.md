@@ -62,6 +62,7 @@ ros2-trace record -o runs/smoke-001 \
   --topic /tf \
   --topic /tf_static \
   --topic /odom \
+  --host-telemetry --telemetry-interval 1 \
   --duration 5
 ```
 
@@ -73,6 +74,7 @@ A successful run should contain:
 runs/smoke-001/
 ├── run.json
 ├── record.log
+├── host-telemetry.jsonl      # when --host-telemetry is enabled
 └── bag/
     ├── metadata.yaml
     └── *.mcap
@@ -84,6 +86,15 @@ Check the result:
 ros2-trace inspect runs/smoke-001
 mcap info runs/smoke-001/bag/*.mcap   # optional MCAP CLI
 ```
+
+Inference integrations can append occasional events during recording:
+
+```bash
+ros2-trace event runs/smoke-001 --model detector-v1 --latency-ms 10.8 \
+  --status success --input-timestamp-ns 1730000000000000000
+```
+
+This command is intended for low-volume summaries, not one subprocess per frame. Events are rejected after the manifest leaves `recording`. The timestamped JSONL sidecar is not yet drawn in the Rerun timeline.
 
 The manifest marks a capture `complete` only when rosbag2 exits acceptably and both metadata and at least one MCAP artifact exist. A failed run is preserved for diagnosis and is not silently deleted.
 
@@ -127,4 +138,4 @@ The CI tests use fake executables and do not require ROS 2. Before using on a ro
 6. Open the MCAP with Rerun and verify topic names and timestamps.
 7. Replay only in a simulator or isolated ROS graph and confirm the expected topics appear.
 
-Write down the ROS distribution, RMW implementation, machine, and simulator/robot used when sharing real-hardware test results.
+Write down the simulator/robot and sensor clock configuration when sharing real-hardware test results. Host provenance is recorded in `run.json`; telemetry is system-wide and best-effort.

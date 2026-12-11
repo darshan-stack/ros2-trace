@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/darshan-stack/ros2-trace/blob/main/schemas/host-telemetry-v1.schema.json",
+  "title": "ros2-trace host telemetry sample v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "sample_time_unix_ns",
+    "sample_time_utc",
+    "monotonic_ns",
+    "cpu_percent",
+    "memory_total_bytes",
+    "memory_available_bytes",
+    "memory_used_bytes",
+    "disk_free_bytes",
+    "temperatures"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "sample_time_unix_ns": { "type": "integer", "minimum": 0 },
+    "sample_time_utc": { "type": "string", "format": "date-time" },
+    "monotonic_ns": { "type": "integer", "minimum": 0 },
+    "cpu_percent": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+    "memory_total_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "memory_available_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "memory_used_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "disk_free_bytes": { "type": ["integer", "null"], "minimum": 0 },
+    "temperatures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sensor", "celsius"],
+        "properties": {
+          "sensor": { "type": "string" },
+          "celsius": { "type": "number", "minimum": -50, "maximum": 200 }
+        }
+      }
+    }
+  }
+}

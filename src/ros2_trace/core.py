@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .telemetry import HostTelemetryRecorder, host_context
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - ROS 2 target is Linux.
+    fcntl = None
 
 SCHEMA_VERSION = 1
 MANIFEST_NAME = "run.json"
@@ -20,6 +29,21 @@ MANIFEST_NAME = "run.json"
 
 class TraceError(RuntimeError):
     """An expected user-facing error in a ros2-trace operation."""
+
+
+@contextmanager
+def _run_lock(run_dir: Path) -> Iterator[None]:
+    lock_path = run_dir / ".run.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 def utc_now() -> str:
@@ -119,7 +143,11 @@ def _artifact_inventory(bag_dir: Path, run_dir: Path) -> list[dict[str, Any]]:
     if not bag_dir.exists():
         return artifacts
     for path in sorted(bag_dir.rglob("*")):
-        if path.is_file() and (path.suffix.lower() == ".mcap" or path.name == "metadata.yaml"):
+        if (
+            path.is_file()
+            and not path.is_symlink()
+            and (path.suffix.lower() == ".mcap" or path.name == "metadata.yaml")
+        ):
             artifacts.append(
                 {
                     "path": path.relative_to(run_dir).as_posix(),
@@ -127,6 +155,21 @@ def _artifact_inventory(bag_dir: Path, run_dir: Path) -> list[dict[str, Any]]:
                     "kind": "mcap" if path.suffix.lower() == ".mcap" else "rosbag2_metadata",
                 }
             )
+    sidecars = {
+        "host-telemetry.jsonl": "host_telemetry",
+        "inference-events.jsonl": "inference_events",
+    }
+    for name, kind in sidecars.items():
+        path = run_dir / name
+        if path.is_file() and not path.is_symlink():
+            artifacts.append(
+                {
+                    "path": path.relative_to(run_dir).as_posix(),
+                    "size_bytes": path.stat().st_size,
+                    "kind": kind,
+                }
+            )
+    artifacts.sort(key=lambda artifact: artifact["path"])
     return artifacts
 
 
@@ -160,6 +203,7 @@ def record_run(
     duration: float | None = None,
     qos_overrides: Path | None = None,
     storage_config: Path | None = None,
+    host_telemetry_interval: float | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Record a ROS 2 run and leave an immutable run directory plus manifest."""
     topics = _validated_topics(topics)
@@ -167,6 +211,8 @@ def record_run(
         raise TraceError("Choose exactly one of explicit topics or --all")
     if duration is not None and duration <= 0:
         raise TraceError("--duration must be greater than zero")
+    if host_telemetry_interval is not None and not 0.1 <= host_telemetry_interval <= 3600:
+        raise TraceError("--telemetry-interval must be between 0.1 and 3600 seconds")
     for optional_file, label in (
         (qos_overrides, "QoS overrides"),
         (storage_config, "storage config"),
@@ -196,6 +242,14 @@ def record_run(
         "return_code": None,
         "storage_id": "mcap",
         "bag_path": "bag",
+        "host_context": host_context(),
+        "host_telemetry": {
+            "enabled": host_telemetry_interval is not None,
+            "path": "host-telemetry.jsonl" if host_telemetry_interval is not None else None,
+            "interval_seconds": host_telemetry_interval,
+            "time_source": "host_wall_clock_utc",
+        },
+        "inference_events_path": "inference-events.jsonl",
         "recording": {
             "topics": topics,
             "all_topics": all_topics,
@@ -213,8 +267,13 @@ def record_run(
     stop_reason = "startup_error"
     interrupted = False
     log_path = run_dir / "record.log"
+    telemetry_recorder: HostTelemetryRecorder | None = None
+    telemetry_summary: dict[str, Any] | None = None
 
     try:
+        if host_telemetry_interval is not None:
+            telemetry_recorder = HostTelemetryRecorder(run_dir, host_telemetry_interval)
+            telemetry_recorder.start()
         with log_path.open("wb") as log_stream:
             process = subprocess.Popen(
                 command,
@@ -239,27 +298,94 @@ def record_run(
     except OSError as exc:
         with log_path.open("a", encoding="utf-8") as log_stream:
             log_stream.write(f"Unable to start ROS 2 recording: {exc}\n")
+    finally:
+        if telemetry_recorder is not None:
+            telemetry_summary = telemetry_recorder.stop()
 
     elapsed = round(time.monotonic() - start_clock, 3)
-    artifacts = _artifact_inventory(bag_dir, run_dir)
-    bag_ready = any(item["kind"] == "rosbag2_metadata" for item in artifacts) and any(
-        item["kind"] == "mcap" for item in artifacts
-    )
-    requested_stop = interrupted or stop_reason == "duration_reached"
-    acceptable_exit = return_code == 0 or (requested_stop and return_code in (-signal.SIGINT, 130))
-    status = "complete" if bag_ready and acceptable_exit else "failed"
-    manifest.update(
-        {
-            "status": status,
-            "finished_at": utc_now(),
-            "elapsed_seconds": elapsed,
-            "stop_reason": stop_reason,
-            "return_code": return_code,
-            "artifacts": artifacts,
-        }
-    )
-    atomic_write_json(manifest_path, manifest)
+    with _run_lock(run_dir):
+        artifacts = _artifact_inventory(bag_dir, run_dir)
+        bag_ready = any(item["kind"] == "rosbag2_metadata" for item in artifacts) and any(
+            item["kind"] == "mcap" for item in artifacts
+        )
+        requested_stop = interrupted or stop_reason == "duration_reached"
+        acceptable_exit = return_code == 0 or (
+            requested_stop and return_code in (-signal.SIGINT, 130)
+        )
+        status = "complete" if bag_ready and acceptable_exit else "failed"
+        manifest.update(
+            {
+                "status": status,
+                "finished_at": utc_now(),
+                "elapsed_seconds": elapsed,
+                "stop_reason": stop_reason,
+                "return_code": return_code,
+                "artifacts": artifacts,
+                "host_telemetry_result": telemetry_summary,
+            }
+        )
+        atomic_write_json(manifest_path, manifest)
     return manifest, (0 if status == "complete" else (return_code or 1))
+
+
+def append_inference_event(
+    run_dir: Path,
+    model_id: str,
+    latency_ms: float,
+    status: str = "success",
+    input_timestamp_ns: int | None = None,
+) -> dict[str, Any]:
+    """Append a low-volume inference event to a currently active run."""
+    run_dir = run_dir.expanduser().resolve()
+    with _run_lock(run_dir):
+        manifest = load_manifest(run_dir)
+        if manifest["status"] != "recording":
+            raise TraceError("Inference events can only be appended while a run is recording")
+        if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 256:
+            raise TraceError("Model ID must contain 1 to 256 characters")
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)):
+            raise TraceError("Inference latency must be a finite, non-negative number")
+        if not math.isfinite(latency_ms) or latency_ms < 0:
+            raise TraceError("Inference latency must be a finite, non-negative number")
+        if status not in {"success", "failure", "timeout"}:
+            raise TraceError("Inference event status must be success, failure, or timeout")
+        if input_timestamp_ns is not None and (
+            isinstance(input_timestamp_ns, bool)
+            or not isinstance(input_timestamp_ns, int)
+            or input_timestamp_ns < 0
+        ):
+            raise TraceError("Input timestamp must be a non-negative integer")
+
+        event_time_ns = time.time_ns()
+        event = {
+            "schema_version": 1,
+            "event_type": "inference",
+            "event_time_unix_ns": event_time_ns,
+            "event_time_utc": datetime.fromtimestamp(
+                event_time_ns / 1_000_000_000, tz=timezone.utc
+            ).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "monotonic_ns": time.monotonic_ns(),
+            "model_id": model_id.strip(),
+            "latency_ms": round(latency_ms, 6),
+            "status": status,
+            "input_timestamp_ns": input_timestamp_ns,
+        }
+        encoded = (
+            json.dumps(event, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
+        ).encode()
+        event_path = run_dir / "inference-events.jsonl"
+        if event_path.is_symlink():
+            raise TraceError("Refusing to append to a symlinked inference-event file")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        file_descriptor = os.open(event_path, flags, 0o600)
+        try:
+            offset = 0
+            while offset < len(encoded):
+                offset += os.write(file_descriptor, encoded[offset:])
+            os.fsync(file_descriptor)
+        finally:
+            os.close(file_descriptor)
+    return event
 
 
 def resolve_bag_path(path: Path) -> Path:

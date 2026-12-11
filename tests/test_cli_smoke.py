@@ -66,6 +66,9 @@ def test_record_inspect_compare_view_and_replay_without_ros_install(tmp_path: Pa
             "/tf",
             "--duration",
             "0.15",
+            "--host-telemetry",
+            "--telemetry-interval",
+            "0.1",
         ],
         env=env,
         text=True,
@@ -79,6 +82,9 @@ def test_record_inspect_compare_view_and_replay_without_ros_install(tmp_path: Pa
     assert manifest["stop_reason"] == "duration_reached"
     assert manifest["recording"]["topics"] == ["/tf"]
     assert any(item["kind"] == "mcap" for item in manifest["artifacts"])
+    assert any(item["kind"] == "host_telemetry" for item in manifest["artifacts"])
+    assert manifest["host_telemetry_result"]["sample_count"] >= 1
+    assert (run_dir / "host-telemetry.jsonl").is_file()
 
     inspect = subprocess.run(
         [sys.executable, "-m", "ros2_trace", "inspect", str(run_dir)],
@@ -124,3 +130,69 @@ def test_record_inspect_compare_view_and_replay_without_ros_install(tmp_path: Pa
     comparison = json.loads(compare.stdout)
     assert comparison["same_topics"] is False
     assert comparison["right_only_topics"] == ["/odom"]
+
+
+def test_event_cli_appends_to_recording_run_only(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    run_dir = tmp_path / "active"
+    run_dir.mkdir()
+    manifest = {
+        "schema_version": 1,
+        "run_id": "active",
+        "status": "recording",
+        "started_at": "2026-12-11T00:00:00Z",
+        "recording": {},
+        "bag_path": "bag",
+    }
+    manifest_path = run_dir / "run.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ros2_trace",
+            "event",
+            str(run_dir),
+            "--model",
+            "detector-v1",
+            "--latency-ms",
+            "8.25",
+            "--input-timestamp-ns",
+            "123456",
+            "--status",
+            "success",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    event = json.loads(result.stdout)
+    assert event["model_id"] == "detector-v1"
+    assert event["input_timestamp_ns"] == 123456
+    assert json.loads((run_dir / "inference-events.jsonl").read_text().splitlines()[0]) == event
+
+    manifest["status"] = "complete"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ros2_trace",
+            "event",
+            str(run_dir),
+            "--model",
+            "detector-v1",
+            "--latency-ms",
+            "8.25",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert rejected.returncode == 2
+    assert "while a run is recording" in rejected.stderr
