@@ -129,6 +129,7 @@ Options and exact syntax are available with `ros2-trace --help` and `ros2-trace 
 - [Timestamp and synchronization model](docs/timestamps.md)
 - [Troubleshooting and safety](docs/troubleshooting.md)
 - [Roadmap](docs/roadmap.md)
+- [AI agent handoff and end-to-end build plan](docs/agent-handoff.md)
 
 ## Development and tests
 
