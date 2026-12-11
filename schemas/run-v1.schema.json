@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/darshan-stack/ros2-trace/blob/main/schemas/run-v1.schema.json",
+  "title": "ros2-trace run manifest v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "run_id",
+    "status",
+    "started_at",
+    "finished_at",
+    "elapsed_seconds",
+    "stop_reason",
+    "return_code",
+    "storage_id",
+    "bag_path",
+    "recording",
+    "command",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["recording", "complete", "failed"] },
+    "started_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": ["string", "null"], "format": "date-time" },
+    "elapsed_seconds": { "type": ["number", "null"], "minimum": 0 },
+    "stop_reason": {
+      "type": ["string", "null"],
+      "enum": ["process_exit", "duration_reached", "user_interrupt", "startup_error", null]
+    },
+    "return_code": { "type": ["integer", "null"] },
+    "storage_id": { "const": "mcap" },
+    "bag_path": { "type": "string", "minLength": 1 },
+    "recording": {
+      "type": "object",
+      "required": [
+        "topics",
+        "all_topics",
+        "use_sim_time",
+        "requested_duration_seconds",
+        "qos_overrides_file",
+        "storage_config_file"
+      ],
+      "properties": {
+        "topics": { "type": "array", "items": { "type": "string" } },
+        "all_topics": { "type": "boolean" },
+        "use_sim_time": { "type": "boolean" },
+        "requested_duration_seconds": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "qos_overrides_file": { "type": ["string", "null"] },
+        "storage_config_file": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "command": { "type": "array", "items": { "type": "string" } },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "size_bytes", "kind"],
+        "properties": {
+          "path": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "kind": { "enum": ["mcap", "rosbag2_metadata"] }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

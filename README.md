@@ -1,0 +1,133 @@
+# ros2-trace
+
+**Record, replay, inspect, and compare ROS 2 runs locally.** `ros2-trace` wraps `rosbag2` to capture selected ROS 2 topics as MCAP, adds a reproducible run manifest, and opens recordings in the Rerun viewer.
+
+This is an early, single-machine developer tool. It does not upload recordings, control a robot, diagnose the correctness of a controller, or claim that two runs are behaviorally equivalent.
+
+## What it does
+
+- Records selected topics or all discovered topics to MCAP through the ROS 2 `rosbag2` CLI.
+- Writes an atomic `run.json` manifest with requested topics, command, timestamps, stop reason, artifacts, and their sizes.
+- Stops cleanly after a requested duration or Ctrl+C so `rosbag2` can finalize its bag.
+- Replays the bag into the currently active ROS 2 graph.
+- Opens MCAP segments in [Rerun](https://rerun.io/) for synchronized visualization.
+- Compares run metadata and recording sizes. This is metadata comparison only, not a signal-level or task-quality comparison.
+
+## Requirements
+
+- Linux with a sourced ROS 2 installation and `rosbag2`.
+- The MCAP storage plugin for the installed ROS 2 distribution: `ros-$ROS_DISTRO-rosbag2-storage-mcap`.
+- Python 3.10 or newer.
+- Rerun is optional and only needed for the `view` command. Install with `python -m pip install rerun-sdk`.
+
+The tool itself has no Python runtime dependencies. ROS 2 and Rerun remain external tools.
+
+## Install from a checkout
+
+```bash
+git clone https://github.com/darshan-stack/ros2-trace.git
+cd ros2-trace
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Open a new shell or source your ROS setup before using the CLI:
+
+```bash
+source /opt/ros/$ROS_DISTRO/setup.bash
+ros2-trace doctor
+```
+
+`doctor` checks whether the ROS 2 CLI is reachable. The MCAP plugin is not actively probed because doing so safely would require starting a recording; install the distribution package listed above and run the smoke test in the setup guide.
+
+## Quick start
+
+Record only the topics needed to reconstruct a run. The `examples/robot-topics.txt` file is a starter list; edit it for your robot.
+
+```bash
+ros2-trace record \
+  --output runs/pick-001 \
+  --topics-file examples/robot-topics.txt \
+  --duration 30
+```
+
+Or name topics directly:
+
+```bash
+ros2-trace record -o runs/pick-002 \
+  --topic /camera/image_raw \
+  --topic /tf \
+  --topic /tf_static \
+  --topic /odom \
+  --topic /joint_states \
+  --topic /diagnostics
+```
+
+Press Ctrl+C to stop early. Each run is written to a new directory; existing output directories are never overwritten.
+
+Inspect, visualize, and replay a completed run:
+
+```bash
+ros2-trace inspect runs/pick-001
+ros2-trace view runs/pick-001
+ros2-trace replay runs/pick-001 --rate 1.0
+```
+
+To compare the capture setup and file sizes of two runs:
+
+```bash
+ros2-trace compare runs/baseline runs/candidate
+```
+
+This comparison does not establish that the robot behaved better or worse. Use Rerun, task-specific metrics, and an explicitly aligned evaluation to assess behavior.
+
+## Simulation time and timestamp alignment
+
+For a ROS simulation that publishes `/clock`, pass `--use-sim-time`:
+
+```bash
+ros2-trace record -o runs/sim-001 --topics-file examples/robot-topics.txt \
+  --use-sim-time --duration 20
+```
+
+Keep the message's sensor timestamp (commonly `header.stamp`) distinct from bag log/receive timestamps. They can differ because of transport delay or clock offsets. Rerun preserves MCAP log and publish timelines when available. See [timestamp and synchronization notes](docs/timestamps.md).
+
+## Command reference
+
+| Command | Purpose |
+|---|---|
+| `ros2-trace doctor` | Check ROS 2 command availability and report optional viewers/tools. |
+| `ros2-trace record ...` | Create a new MCAP run directory and manifest. |
+| `ros2-trace inspect PATH` | Print run manifest information; for a raw ROS 2 bag, delegate to `ros2 bag info`. |
+| `ros2-trace view PATH` | Open MCAP file(s) using `rerun`. |
+| `ros2-trace replay PATH` | Play a run or bag into the sourced ROS 2 graph. |
+| `ros2-trace compare LEFT RIGHT` | Compare capture metadata and artifact byte sizes. |
+
+Options and exact syntax are available with `ros2-trace --help` and `ros2-trace COMMAND --help`.
+
+## Documentation
+
+- [Getting started and ROS 2 setup](docs/getting-started.md)
+- [Architecture and run format](docs/architecture.md)
+- [Timestamp and synchronization model](docs/timestamps.md)
+- [Troubleshooting and safety](docs/troubleshooting.md)
+- [Roadmap](docs/roadmap.md)
+
+## Development and tests
+
+```bash
+python -m pip install -e '.[dev]'
+pytest
+ruff check .
+```
+
+The automated CLI smoke test uses a fake `ros2` executable, so it can validate command construction, graceful stop, manifest creation, and viewer invocation without a ROS installation. It does not replace a real-robot or simulator test. See [getting started](docs/getting-started.md#real-ros-2-smoke-test) before recording robot data.
+
+## Safety and privacy
+
+Recordings stay on the local machine. The program invokes `ros2` and `rerun` with argument arrays, not a shell command. `record` refuses to reuse an existing output directory. `--all` is opt-in because recording every topic can consume disk quickly. Replay publishes recorded messages onto the active ROS graph; isolate the target system or use a simulator if replay could trigger actuators.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
