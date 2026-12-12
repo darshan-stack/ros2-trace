@@ -22,6 +22,7 @@ from .core import (
     summarize_mcap,
     validate_run,
 )
+from .dashboard import serve_dashboard
 
 
 def _positive_float(value: str) -> float:
@@ -142,6 +143,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--status", choices=["success", "failure", "timeout"], default="success"
     )
 
+    dashboard = subparsers.add_parser(
+        "dashboard", help="browse existing run folders in a read-only local web dashboard"
+    )
+    dashboard.add_argument("path", type=Path, help="folder containing run directories or a run")
+    dashboard.add_argument("--port", type=int, default=8765, help="local port (default: 8765)")
+    dashboard.add_argument(
+        "--open-browser", action="store_true", help="open the dashboard in the default browser"
+    )
+
     subparsers.add_parser("doctor", help="check ROS 2, rosbag2, MCAP CLI, and Rerun availability")
     return parser
 
@@ -239,6 +249,11 @@ def main(argv: list[str] | None = None) -> int:
                 input_timestamp_ns=args.input_timestamp_ns,
             )
             print(json.dumps(event, indent=2, sort_keys=True))
+            return 0
+        if args.command == "dashboard":
+            if not 1 <= args.port <= 65535:
+                raise TraceError("Dashboard port must be between 1 and 65535")
+            serve_dashboard(args.path, port=args.port, open_browser=args.open_browser)
             return 0
         if args.command == "doctor":
             result = check_environment()

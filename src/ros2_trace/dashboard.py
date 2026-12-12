@@ -1,0 +1,545 @@
+"""Read-only local web dashboard for existing ros2-trace run folders."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from pathlib import Path
+from threading import Lock
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .core import TraceError, resolve_bag_path, summarize_mcap, validate_run
+
+_SUMMARY_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+_SUMMARY_CACHE_LOCK = Lock()
+
+
+def _json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _discover_runs(root: Path) -> list[dict[str, Any]]:
+    """Discover immediate child runs (or root itself), without following symlinks."""
+    candidates = [root] if (root / "run.json").is_file() else []
+    if not candidates:
+        try:
+            candidates = [
+                item
+                for item in root.iterdir()
+                if item.is_dir() and not item.is_symlink() and (item / "run.json").is_file()
+            ]
+        except OSError:
+            return []
+    runs: list[dict[str, Any]] = []
+    for path in candidates:
+        if path.is_symlink():
+            continue
+        try:
+            manifest = json.loads((path / "run.json").read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("run_id"), str):
+                continue
+            runs.append(
+                {
+                    "key": "." if path == root else path.relative_to(root).as_posix(),
+                    "run_id": manifest["run_id"],
+                    "status": manifest.get("status", "unknown"),
+                    "started_at": manifest.get("started_at"),
+                    "finished_at": manifest.get("finished_at"),
+                    "elapsed_seconds": manifest.get("elapsed_seconds"),
+                    "host_context": manifest.get("host_context", {}),
+                    "topics": manifest.get("recording", {}).get("topics", []),
+                    "all_topics": manifest.get("recording", {}).get("all_topics", False),
+                    "bag_path": manifest.get("bag_path"),
+                    "artifacts": manifest.get("artifacts", []),
+                    "_path": path,
+                }
+            )
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
+    runs.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+    return runs
+
+
+def _safe_run_path(root: Path, key: str) -> Path:
+    if not key or Path(key).is_absolute() or ".." in Path(key).parts:
+        raise TraceError("Invalid run path")
+    candidate = root / key
+    current = root
+    for component in Path(key).parts:
+        current = current / component
+        if current.is_symlink():
+            raise TraceError("Run path contains a symlink")
+    path = candidate.resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise TraceError("Run path is outside the configured root") from exc
+    if path.is_symlink() or not (path / "run.json").is_file():
+        raise TraceError("Run manifest not found")
+    return path
+
+
+def _checked_summary(run_path: Path) -> dict[str, Any]:
+    bag_dir = resolve_bag_path(run_path)
+    for segment in bag_dir.rglob("*.mcap"):
+        if segment.is_symlink():
+            raise TraceError(f"MCAP segment is a symlink: {segment.name}")
+        try:
+            segment.resolve().relative_to(run_path)
+        except ValueError as exc:
+            raise TraceError("MCAP segment resolves outside the run directory") from exc
+    return summarize_mcap(run_path)
+
+
+def _list_summary(run_path: Path) -> dict[str, Any]:
+    """Get list-page counts, caching against manifest/segment sizes and mtimes."""
+    try:
+        manifest = json.loads((run_path / "run.json").read_text(encoding="utf-8"))
+        if manifest.get("status") == "recording":
+            return {
+                "summary_available": False,
+                "summary_error": "Run is still recording; refresh after it stops.",
+            }
+        bag_dir = resolve_bag_path(run_path)
+        files_to_check = [run_path / "run.json", *sorted(bag_dir.rglob("*.mcap"))]
+        fingerprint = tuple(
+            (path.relative_to(run_path).as_posix(), path.stat().st_size, path.stat().st_mtime_ns)
+            for path in files_to_check
+            if path.is_file()
+        )
+    except (TraceError, OSError, ValueError) as exc:
+        return {"summary_available": False, "summary_error": str(exc)}
+    with _SUMMARY_CACHE_LOCK:
+        cached = _SUMMARY_CACHE.get(run_path)
+        if cached and cached[0] == fingerprint:
+            return cached[1]
+    try:
+        summary = _checked_summary(run_path)
+        counts: dict[str, int] = {}
+        for file_summary in summary.get("files", []):
+            for topic in file_summary.get("topics", []):
+                name = topic["name"]
+                counts[name] = counts.get(name, 0) + topic["message_count"]
+        span = (
+            summary["log_time_end_ns"] - summary["log_time_start_ns"]
+            if summary.get("log_time_start_ns") is not None
+            and summary.get("log_time_end_ns") is not None
+            else None
+        )
+        result = {
+            "summary_available": True,
+            "message_count": summary["message_count"],
+            "topic_count": len(counts),
+            "topic_counts": counts,
+            "rates_hz": {
+                name: round(count / (span / 1e9), 3) if span and span > 0 else None
+                for name, count in counts.items()
+            },
+            "summary_error": None,
+        }
+    except (TraceError, OSError) as exc:
+        result = {"summary_available": False, "summary_error": str(exc)}
+    with _SUMMARY_CACHE_LOCK:
+        _SUMMARY_CACHE[run_path] = (fingerprint, result)
+        if len(_SUMMARY_CACHE) > 128:
+            _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
+    return result
+
+
+def _run_detail(run_path: Path) -> dict[str, Any]:
+    manifest = json.loads((run_path / "run.json").read_text(encoding="utf-8"))
+    validation = validate_run(run_path)
+    summary: dict[str, Any] | None = None
+    summary_error: str | None = None
+    if manifest.get("status") == "recording":
+        summary_error = "Run is still recording; refresh after it stops."
+    else:
+        try:
+            summary = _checked_summary(run_path)
+        except (TraceError, OSError) as exc:
+            summary_error = str(exc)
+
+    expected = manifest.get("recording", {}).get("topics", [])
+    observed: dict[str, int] = {}
+    if summary:
+        combined: dict[str, int] = {}
+        for file_summary in summary.get("files", []):
+            for topic in file_summary.get("topics", []):
+                combined[topic["name"]] = combined.get(topic["name"], 0) + topic["message_count"]
+        observed = combined
+    quality: list[dict[str, str]] = []
+    if manifest.get("status") != "complete":
+        quality.append(
+            {
+                "level": "error",
+                "text": (
+                    f"Recording status is {manifest.get('status')!r}; "
+                    "this run did not finalize cleanly."
+                ),
+            }
+        )
+    elif not validation["valid"]:
+        quality.append(
+            {"level": "error", "text": "The artifact structure does not pass validation."}
+        )
+    else:
+        quality.append(
+            {
+                "level": "ok",
+                "text": "Manifest status and inventoried files pass structural validation.",
+            }
+        )
+    if summary is not None:
+        if summary.get("message_count", 0) == 0:
+            quality.append(
+                {
+                    "level": "warning",
+                    "text": (
+                        "The bag is finalized but contains zero messages; "
+                        "it may not be useful data."
+                    ),
+                }
+            )
+        for topic in expected:
+            if observed.get(topic, 0) == 0:
+                quality.append(
+                    {
+                        "level": "warning",
+                        "text": f"Expected topic {topic} has zero observed messages.",
+                    }
+                )
+        if observed and expected and set(observed) - set(expected):
+            quality.append(
+                {
+                    "level": "info",
+                    "text": "The bag contains topics not listed in the requested topic selection.",
+                }
+            )
+    elif summary_error:
+        quality.append(
+            {
+                "level": "unavailable",
+                "text": f"Message-level quality is unavailable: {summary_error}",
+            }
+        )
+    duration = (
+        summary.get("log_time_end_ns") - summary.get("log_time_start_ns")
+        if summary
+        and summary.get("log_time_start_ns") is not None
+        and summary.get("log_time_end_ns") is not None
+        else None
+    )
+    topic_rows = []
+    for topic in sorted(set(expected) | set(observed)):
+        count = observed.get(topic)
+        if summary is not None and topic in expected and count is None:
+            count = 0
+        topic_rows.append(
+            {
+                "name": topic,
+                "expected": topic in expected,
+                "message_count": count,
+                "rate_hz": round(count / (duration / 1e9), 3)
+                if count is not None and duration and duration > 0
+                else None,
+            }
+        )
+
+    log_tail = ""
+    log_path = run_path / "record.log"
+    if log_path.is_file():
+        try:
+            with log_path.open(encoding="utf-8", errors="replace") as stream:
+                log_tail = "".join(deque(stream, maxlen=120))
+        except OSError:
+            pass
+    telemetry: list[dict[str, Any]] = []
+    telemetry_path = run_path / "host-telemetry.jsonl"
+    if telemetry_path.is_file():
+        try:
+            with telemetry_path.open(encoding="utf-8", errors="replace") as stream:
+                lines = deque(stream, maxlen=200)
+            for line in lines:
+                if line.strip():
+                    try:
+                        telemetry.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            telemetry = []
+    return {
+        "manifest": manifest,
+        "validation": validation,
+        "summary": summary,
+        "summary_error": summary_error,
+        "quality": quality,
+        "topics": topic_rows,
+        "log_tail": log_tail,
+        "telemetry": telemetry,
+        "run_directory": str(run_path),
+        "viewer_command": f"ros2-trace view {run_path}",
+    }
+
+
+def _preflight(requested_topics: list[str]) -> dict[str, Any]:
+    ros2 = shutil.which("ros2")
+    info: dict[str, Any] = {
+        "ros_distro": os.environ.get("ROS_DISTRO"),
+        "rmw_implementation": os.environ.get("RMW_IMPLEMENTATION"),
+        "ros_domain_id": os.environ.get("ROS_DOMAIN_ID", "0"),
+        "ros2_cli": {"available": ros2 is not None, "path": ros2},
+        "rerun_viewer": {"available": shutil.which("rerun") is not None},
+        "mcap_python": False,
+        "mcap_storage_plugin": {"available": None, "note": "Not probed"},
+        "topics": [],
+        "topic_error": None,
+        "disk": None,
+        "warnings": [],
+    }
+    try:
+        import mcap.reader  # noqa: F401
+
+        info["mcap_python"] = True
+    except ImportError:
+        info["warnings"].append("Install ros2-trace[mcap] to inspect message counts and rates.")
+    if ros2:
+        try:
+            proc = subprocess.run(
+                [ros2, "topic", "list", "-t"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                info["topics"] = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            else:
+                info["topic_error"] = (proc.stderr or proc.stdout).strip()[:800]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            info["topic_error"] = str(exc)
+        try:
+            proc = subprocess.run(
+                [ros2, "pkg", "prefix", "rosbag2_storage_mcap"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            info["mcap_storage_plugin"] = {
+                "available": proc.returncode == 0,
+                "path": proc.stdout.strip() if proc.returncode == 0 else None,
+                "note": "Checked with ros2 pkg prefix; no recording was started.",
+            }
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            info["mcap_storage_plugin"] = {"available": False, "note": str(exc)}
+    else:
+        info["warnings"].append(
+            "ROS 2 CLI is not available in this shell; source the ROS setup "
+            "before launching the dashboard."
+        )
+    if requested_topics:
+        visible_names = {line.split(" [", 1)[0] for line in info["topics"]}
+        for topic in requested_topics:
+            if topic not in visible_names:
+                info["warnings"].append(
+                    f"Requested topic {topic} is not currently visible in the active ROS graph."
+                )
+    return info
+
+
+def serve_dashboard(root: Path, port: int = 8765, open_browser: bool = False) -> None:
+    """Serve the read-only dashboard on IPv4 loopback only."""
+    root = root.expanduser().resolve()
+    if not root.is_dir():
+        raise TraceError(f"Run folder root does not exist or is not a directory: {root}")
+    page = files("ros2_trace").joinpath("dashboard.html").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ros2-trace-dashboard"
+
+        def _send(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
+            if host not in {"127.0.0.1", "localhost"}:
+                self._send(
+                    403,
+                    _json_bytes({"error": "Loopback Host header required"}),
+                    "application/json; charset=utf-8",
+                )
+                return
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            try:
+                if parsed.path == "/":
+                    self._send(200, page, "text/html; charset=utf-8")
+                elif parsed.path == "/api/runs":
+                    runs = _discover_runs(root)
+                    q = query.get("q", [""])[0].casefold()
+                    status = query.get("status", [""])[0]
+                    selected = [
+                        run
+                        for run in runs
+                        if (not q or q in json.dumps(run, default=str).casefold())
+                        and (not status or run["status"] == status)
+                    ]
+                    for run in selected:
+                        run_path = run.pop("_path")
+                        run.pop("_path", None)
+                        run["artifact_bytes"] = sum(
+                            a.get("size_bytes", 0) for a in run["artifacts"] if isinstance(a, dict)
+                        )
+                        run.update(_list_summary(run_path))
+                    self._send(
+                        200,
+                        _json_bytes({"root": str(root), "runs": selected}),
+                        "application/json; charset=utf-8",
+                    )
+                elif parsed.path == "/api/run":
+                    run_path = _safe_run_path(root, query.get("key", [""])[0])
+                    self._send(
+                        200, _json_bytes(_run_detail(run_path)), "application/json; charset=utf-8"
+                    )
+                elif parsed.path == "/api/preflight":
+                    requested = [
+                        topic.strip()
+                        for topic in query.get("topics", [""])[0].split(",")
+                        if topic.strip()
+                    ]
+                    disk = shutil.disk_usage(root)
+                    payload = _preflight(requested)
+                    payload["disk"] = {
+                        "free_bytes": disk.free,
+                        "total_bytes": disk.total,
+                        "used_bytes": disk.used,
+                    }
+                    self._send(200, _json_bytes(payload), "application/json; charset=utf-8")
+                elif parsed.path == "/api/compare":
+                    left_path = _safe_run_path(root, query.get("left", [""])[0])
+                    right_path = _safe_run_path(root, query.get("right", [""])[0])
+                    left, right = _run_detail(left_path), _run_detail(right_path)
+                    lm, rm = left["manifest"], right["manifest"]
+                    lt = {
+                        item["name"]: item["message_count"]
+                        for item in left["topics"]
+                        if item["message_count"] is not None
+                    }
+                    rt = {
+                        item["name"]: item["message_count"]
+                        for item in right["topics"]
+                        if item["message_count"] is not None
+                    }
+                    left_rates = {
+                        item["name"]: item["rate_hz"]
+                        for item in left["topics"]
+                        if item["rate_hz"] is not None
+                    }
+                    right_rates = {
+                        item["name"]: item["rate_hz"]
+                        for item in right["topics"]
+                        if item["rate_hz"] is not None
+                    }
+                    counts_available = left["summary"] is not None and right["summary"] is not None
+                    settings = [
+                        "all_topics",
+                        "use_sim_time",
+                        "requested_duration_seconds",
+                        "qos_overrides_file",
+                        "storage_config_file",
+                    ]
+                    left_rec, right_rec = lm.get("recording", {}), rm.get("recording", {})
+                    payload = {
+                        "left": {"run_id": lm["run_id"], "key": query.get("left", [""])[0]},
+                        "right": {"run_id": rm["run_id"], "key": query.get("right", [""])[0]},
+                        "left_topics": lt,
+                        "right_topics": rt,
+                        "counts_available": counts_available,
+                        "rates_hz": {"left": left_rates, "right": right_rates},
+                        "time_bounds_ns": {
+                            "left": {
+                                "start": left["summary"].get("log_time_start_ns")
+                                if left["summary"]
+                                else None,
+                                "end": left["summary"].get("log_time_end_ns")
+                                if left["summary"]
+                                else None,
+                            },
+                            "right": {
+                                "start": right["summary"].get("log_time_start_ns")
+                                if right["summary"]
+                                else None,
+                                "end": right["summary"].get("log_time_end_ns")
+                                if right["summary"]
+                                else None,
+                            },
+                        },
+                        "missing_from_right": sorted(set(lt) - set(rt)),
+                        "added_in_right": sorted(set(rt) - set(lt)),
+                        "counts": {
+                            topic: {
+                                "left": lt.get(topic),
+                                "right": rt.get(topic),
+                                "delta": (rt[topic] - lt[topic])
+                                if topic in lt and topic in rt
+                                else None,
+                                "left_rate_hz": left_rates.get(topic),
+                                "right_rate_hz": right_rates.get(topic),
+                            }
+                            for topic in sorted(set(lt) | set(rt))
+                        },
+                        "settings": [
+                            {
+                                "name": key,
+                                "left": left_rec.get(key),
+                                "right": right_rec.get(key),
+                                "same": left_rec.get(key) == right_rec.get(key),
+                            }
+                            for key in settings
+                        ],
+                        "artifact_bytes": {
+                            "left": sum(a.get("size_bytes", 0) for a in lm.get("artifacts", [])),
+                            "right": sum(a.get("size_bytes", 0) for a in rm.get("artifacts", [])),
+                        },
+                        "note": (
+                            "Comparison is based on metadata, MCAP counts and file sizes. "
+                            "It does not measure sensor-value or robot-behavior equivalence."
+                        ),
+                    }
+                    self._send(200, _json_bytes(payload), "application/json; charset=utf-8")
+                else:
+                    self._send(
+                        404, _json_bytes({"error": "Not found"}), "application/json; charset=utf-8"
+                    )
+            except (TraceError, OSError, ValueError, json.JSONDecodeError) as exc:
+                self._send(400, _json_bytes({"error": str(exc)}), "application/json; charset=utf-8")
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"[dashboard] {self.address_string()} {fmt % args}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(
+        f"ros2-trace dashboard: http://127.0.0.1:{server.server_port} (read-only; runs: {root})",
+        flush=True,
+    )
+    if open_browser:
+        webbrowser.open(f"http://127.0.0.1:{server.server_port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nDashboard stopped.", flush=True)
+    finally:
+        server.server_close()

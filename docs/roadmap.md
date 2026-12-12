@@ -28,6 +28,15 @@ The first release favors an end-to-end, testable local workflow over a broad fea
 - Add synchronized overlays for inference latency, dropped frames, and ROS topic frequency.
 - Compare selected task metrics only when the evaluator, input set, and timebase are explicitly declared.
 
+## Local dashboard — initial read-only increment
+
+- [x] Browse, search, and filter existing run folders and inspect their manifest context.
+- [x] Show artifact validation separately from optional message-level quality evidence, including zero-message warnings.
+- [x] Add on-demand local ROS preflight checks and metadata/count/artifact comparison.
+- [ ] Add capture controls only after lifecycle and recovery behavior have dedicated safety review and tests.
+
+The first dashboard is a loopback-only reader, not a remote service. It does not modify or upload runs. MCAP content counts and rates require the optional `mcap` dependency; preflight visibility is a point-in-time observation of the active shell's ROS graph.
+
 ## Later research
 
 - A plugin API for middleware and hardware communication adapters, including low-latency transport integration and measured latency/loss tests.

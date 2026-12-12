@@ -15,6 +15,7 @@ CLI arguments
 run directory ── replay ──> ros2 bag play ──> active ROS 2 graph
              └─ view ─────> Rerun CLI ──────> synchronized MCAP viewer
 inference producer ── event CLI ──> inference-events.jsonl
+run folders ── dashboard (127.0.0.1, read-only) ──> browse / detail / preflight / compare
 ```
 
 `ros2-trace` is an orchestration and run-provenance layer. It does not implement ROS 2 transport, deserialize every ROS message, or replace rosbag2. MCAP remains the data file format and Rerun is the first visualization adapter.
@@ -28,6 +29,7 @@ inference producer ── event CLI ──> inference-events.jsonl
 - `record.log` preserves rosbag2 output for failures and operational debugging.
 - `telemetry.py` samples best-effort Linux host metrics when telemetry is enabled.
 - `inference-events.jsonl` stores low-volume inference summaries appended through the CLI.
+- `ros2_trace.dashboard` serves a dependency-free local read-only interface. The filesystem and `run.json` remain authoritative; it discovers direct child run folders and never writes to run data.
 
 External commands are launched with argument arrays and `shell=False`. Paths are resolved before recording. Existing run directories are never overwritten.
 
@@ -75,4 +77,4 @@ The recorder stores source messages in MCAP through rosbag2. Host telemetry and 
 
 ## Deliberately out of scope for the current release
 
-No dashboard server, cloud upload, robot control, hidden background daemon, automatic AI diagnosis, sensor synchronization correction, per-process/device-health collector, hardware-specific latency claim, Rerun sidecar overlay, or signal-level run comparison is included. The middleware and hardware-communication plugin API is also not implemented; it needs explicit transport boundaries and measured latency/loss tests before it can be trusted.
+No capture controls, cloud upload, robot control, hidden background daemon, automatic AI diagnosis, sensor synchronization correction, per-process/device-health collector, hardware-specific latency claim, Rerun sidecar overlay, or signal-level run comparison is included. The read-only dashboard binds to loopback and does not expose a control interface. The middleware and hardware-communication plugin API is also not implemented; it needs explicit transport boundaries and measured latency/loss tests before it can be trusted.

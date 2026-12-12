@@ -35,6 +35,9 @@ ros2-trace = "ros2_trace.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+ros2_trace = ["dashboard.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

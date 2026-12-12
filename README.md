@@ -15,6 +15,7 @@ This is an early, single-machine developer tool. It does not upload recordings, 
 - Optionally samples Linux host CPU, memory, free disk, and thermal-zone values to a timestamped JSONL sidecar.
 - Accepts low-volume inference events with model ID, latency, status, and an optional input timestamp.
 - Accepts a versioned JSON run configuration with capture settings and optional experiment provenance.
+- Browses existing run folders in a local, read-only dashboard with quality evidence, preflight checks, and run comparison.
 
 ## Requirements
 
@@ -109,6 +110,16 @@ ros2-trace compare runs/baseline runs/candidate
 
 This comparison does not establish that the robot behaved better or worse. Use Rerun, task-specific metrics, and an explicitly aligned evaluation to assess behavior.
 
+## Local dashboard
+
+Start the read-only dashboard against a directory containing run folders (or directly against one run):
+
+```bash
+ros2-trace dashboard runs --open-browser
+```
+
+The server binds only to `127.0.0.1` (default port `8765`; use `--port` to change it). It reads manifests and artifacts in place; it does not start, stop, replay, modify, or upload runs. The Runs page supports search and status filtering; run details show structural validation, optional MCAP topic counts/rates, manifest context, telemetry, and the recorder log. MCAP summary reads are cached until a manifest or segment changes; if an MCAP lacks summary statistics, message counting may scan the full segment and add disk I/O. Preflight checks the sourced ROS environment, currently visible topics, MCAP plugin package visibility, and free disk space. Compare highlights topic/count/rate/log-time/configuration and artifact-size differences. Install `ros2-trace[mcap]` for message counts and rates; without it, structure checks still work but content-quality evidence is unavailable. Preflight requests `ros2 topic list -t` and `ros2 pkg prefix` only when the user runs checks. These are point-in-time observations, not claims of synchronized clocks or behavioral equivalence.
+
 ## Simulation time and timestamp alignment
 
 For a ROS simulation that publishes `/clock`, pass `--use-sim-time`:
@@ -133,6 +144,7 @@ Keep the message's sensor timestamp (commonly `header.stamp`) distinct from bag 
 | `ros2-trace replay PATH` | Play a run or bag into the sourced ROS 2 graph. |
 | `ros2-trace compare LEFT RIGHT` | Compare capture metadata and artifact byte sizes. |
 | `ros2-trace event RUN ...` | Append one low-volume inference event while the run is recording. |
+| `ros2-trace dashboard PATH [--port PORT] [--open-browser]` | Browse existing runs in a read-only loopback dashboard. |
 
 Options and exact syntax are available with `ros2-trace --help` and `ros2-trace COMMAND --help`.
 
