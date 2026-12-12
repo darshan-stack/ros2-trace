@@ -10,26 +10,29 @@ The first release favors an end-to-end, testable local workflow over a broad fea
 - [x] Inspect, replay, and open MCAP in Rerun.
 - [x] Compare capture settings and artifact sizes.
 - [x] Test CLI paths using fake ros2/rerun executables.
+- [x] Record host OS/runtime provenance in the run manifest.
+- [x] Optionally sample Linux host CPU, memory, free disk, and thermal zones to JSONL.
+- [x] Add a low-volume, append-only inference-event CLI interface with timestamped JSONL output.
 
-## 0.2 — Reproducible run context
+## 0.2 — Reproducible run context and data validation
 
-- Add optional metadata for ROS distribution, RMW, host, robot identifier, git revision, and experiment labels.
-- Add a validated run-config file and strict schema migration tests.
-- Add MCAP summary extraction and topic/message-count reporting.
-- Add bag validation and checksum options, with a clear performance cost.
+- [x] Add robot identifier, source revision, experiment labels, and operator metadata to run context.
+- [x] Add a validated versioned JSON run-config file and schema validation tests.
+- [x] Add read-only run artifact validation and opt-in SHA-256 checksums with explicit I/O cost.
+- [x] Add optional MCAP summary extraction and topic/message-count reporting; structural validation remains a separate file-level check.
 
 ## 0.3 — Physical-AI diagnostics
 
-- Add opt-in Linux device telemetry (CPU, memory, temperatures, throttling) with sampling intervals and clock provenance.
-- Add edge-inference events through a small adapter interface rather than framework-specific coupling.
+- Add throttling, device-specific counters, and per-process telemetry with clear platform support.
+- Add a Python adapter interface for inference frameworks that calls the low-volume event API without shell-per-event overhead.
 - Add synchronized overlays for inference latency, dropped frames, and ROS topic frequency.
 - Compare selected task metrics only when the evaluator, input set, and timebase are explicitly declared.
 
 ## Later research
 
-- Additional middleware and transport adapters, with measured latency and loss tests.
+- A plugin API for middleware and hardware communication adapters, including low-latency transport integration and measured latency/loss tests.
 - Hardware-in-the-loop and simulator regression suite.
 - Plugin API for non-ROS device telemetry and embedded communication links.
 - Optional local UI or dataset curation workflow after the capture contract stabilizes.
 
-Roadmap items are plans, not implemented or validated features. The repository README is the source of truth for current support.
+Roadmap items are plans, not implemented or validated features. The JSONL sidecars are recorded with timestamps but are not yet overlaid in Rerun. The repository README is the source of truth for current support. ROS 2/MCAP hardware validation is still pending.

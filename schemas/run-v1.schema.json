@@ -28,11 +28,59 @@
     "elapsed_seconds": { "type": ["number", "null"], "minimum": 0 },
     "stop_reason": {
       "type": ["string", "null"],
-      "enum": ["process_exit", "duration_reached", "user_interrupt", "startup_error", null]
+      "enum": ["process_exit", "duration_reached", "user_interrupt", "termination_signal", "startup_error", null]
     },
     "return_code": { "type": ["integer", "null"] },
     "storage_id": { "const": "mcap" },
     "bag_path": { "type": "string", "minLength": 1 },
+    "host_context": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] },
+      "properties": {
+        "os": { "type": ["string", "null"] },
+        "os_release": { "type": ["string", "null"] },
+        "machine": { "type": ["string", "null"] },
+        "python": { "type": ["string", "null"] },
+        "ros_distro": { "type": ["string", "null"] },
+        "rmw_implementation": { "type": ["string", "null"] },
+        "ros_domain_id": { "type": ["string", "null"] }
+      }
+    },
+    "host_telemetry": {
+      "type": "object",
+      "required": ["enabled", "path", "interval_seconds", "time_source"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": { "type": ["string", "null"] },
+        "interval_seconds": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "time_source": { "const": "host_wall_clock_utc" }
+      },
+      "additionalProperties": true
+    },
+    "host_telemetry_result": {
+      "type": ["object", "null"],
+      "properties": {
+        "path": { "type": "string" },
+        "interval_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "sample_count": { "type": "integer", "minimum": 0 },
+        "write_error_count": { "type": "integer", "minimum": 0 },
+        "time_source": { "const": "host_wall_clock_utc" }
+      },
+      "additionalProperties": true
+    },
+    "inference_events_path": { "type": "string" },
+    "run_config_path": { "type": ["string", "null"] },
+    "run_context": {
+      "type": ["object", "null"],
+      "properties": {
+        "robot_id": { "type": ["string", "null"] },
+        "experiment_id": { "type": ["string", "null"] },
+        "source_revision": { "type": ["string", "null"] },
+        "labels": { "type": "array", "items": { "type": "string" } },
+        "metadata": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
     "recording": {
       "type": "object",
       "required": [
@@ -62,7 +110,9 @@
         "properties": {
           "path": { "type": "string" },
           "size_bytes": { "type": "integer", "minimum": 0 },
-          "kind": { "enum": ["mcap", "rosbag2_metadata"] }
+          "kind": {
+            "enum": ["mcap", "rosbag2_metadata", "host_telemetry", "inference_events", "run_config"]
+          }
         },
         "additionalProperties": true
       }

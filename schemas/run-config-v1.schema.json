@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/darshan-stack/ros2-trace/blob/main/schemas/run-config-v1.schema.json",
+  "title": "ros2-trace run configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "topics": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "all_topics": { "type": "boolean" },
+    "use_sim_time": { "type": "boolean", "default": false },
+    "duration_seconds": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+    "qos_overrides_file": { "type": ["string", "null"], "minLength": 1 },
+    "storage_config_file": { "type": ["string", "null"], "minLength": 1 },
+    "labels": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+      "uniqueItems": true,
+      "default": []
+    },
+    "robot_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+    "experiment_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+    "source_revision": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+    "metadata": {
+      "type": "object",
+      "default": {},
+      "propertyNames": { "minLength": 1, "maxLength": 128 },
+      "additionalProperties": {
+        "type": ["string", "number", "integer", "boolean", "null"]
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "required": ["topics"],
+      "properties": {
+        "topics": { "minItems": 1 },
+        "all_topics": { "const": false }
+      }
+    },
+    {
+      "required": ["all_topics"],
+      "properties": {
+        "all_topics": { "const": true },
+        "topics": { "maxItems": 0 }
+      }
+    }
+  ]
+}
