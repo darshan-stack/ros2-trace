@@ -133,7 +133,7 @@ def build_record_command(
     if all_topics:
         command.append("--all")
     else:
-        command.extend(["--topics", *_validated_topics(topics)])
+        command.extend(_validated_topics(topics))
     if use_sim_time:
         command.append("--use-sim-time")
     if qos_overrides:

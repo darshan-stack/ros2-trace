@@ -40,7 +40,6 @@ def test_build_record_command_explicit_topics(tmp_path: Path) -> None:
         "mcap",
         "--output",
         str(tmp_path / "bag"),
-        "--topics",
         "/camera/image",
         "/tf",
         "--use-sim-time",

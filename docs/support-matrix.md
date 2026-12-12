@@ -8,10 +8,10 @@ This is an evidence ledger, not a claim that every listed environment is product
 |---|---|---|
 | Operating system | Linux is the documented target; CI runs on `ubuntu-latest`. | Package, fake-command, and unit checks pass in this sandbox. No hardware qualification is implied. |
 | Python | Package metadata requires Python 3.10+. CI is configured for 3.10, 3.11, and 3.12. | Check the current CI result for the exact revision; the local session used Python 3.12. |
-| ROS 2 distribution | No distribution is declared as production-qualified. | A dedicated GitHub Actions workflow is configured for ROS 2 Humble and Jazzy. Its real ROS graph smoke results are pending on CI; fake-command tests do not establish compatibility. |
-| RMW implementation | None qualified for production. | The ROS workflow runs the same real record/replay smoke test with Fast DDS and Cyclone DDS for each configured distribution. This is software integration evidence only, not robot, sensor-QoS, workload, or reliability qualification. |
-| MCAP storage plugin | Must match the sourced ROS distribution. | The local environment does not contain `ros2` or the rosbag2 MCAP storage plugin. |
-| MCAP parser | Optional `mcap` extra; tested with generated MCAP fixtures. | This validates the summary reader path, not rosbag2's generated MCAP files on a live ROS system. |
+| ROS 2 distribution | No distribution is declared as production-qualified. | Real ROS record/replay smoke jobs passed for Humble and Jazzy on commit `409728010cd10ffeae91b57c7008dfc16865b6ec`; fake-command tests alone do not establish compatibility. |
+| RMW implementation | None qualified for production. | Fast DDS and Cyclone DDS each passed the smoke test on both configured distributions. This is software integration evidence only, not robot, sensor-QoS, workload, or reliability qualification. |
+| MCAP storage plugin | Must match the sourced ROS distribution. | The workflow-installed rosbag2 MCAP plugin participated in the four passing ROS matrix jobs. The local sandbox still does not contain `ros2` or that plugin. |
+| MCAP parser | Optional `mcap` extra; tested with generated MCAP fixtures. | The four live ROS jobs also summarized rosbag2-generated MCAP files; this does not qualify other plugin or parser versions. |
 | Rerun | Optional external viewer. | The local environment has no `rerun` executable; no viewer-version matrix has been tested. |
 | Target platform/workloads | Simulator or representative robot and topic set are not yet selected in this environment. | Choose the target with the project owner; keep replay isolated from live control subscribers. |
 
@@ -33,9 +33,9 @@ Do not publish performance or reliability thresholds until the target hardware a
 
 Before calling a ROS distribution/RMW/robot combination supported, record: exact ros2-trace commit; OS/architecture; Python version; ROS distribution; RMW; rosbag2 and storage plugin versions; simulator/robot and hardware; topics and QoS; sensor/source clock policy; test duration; `ros2-trace validate` output; MCAP summary and `ros2 bag info`; Rerun version/results; replay isolation; and any failure or loss observations.
 
-The sandbox used for the current development increment does not have `ros2`, the MCAP storage plugin, or `rerun` installed. Real ROS 2, simulator, robot, and viewer validation therefore remain pending.
+The sandbox used for the current development increment does not have `ros2`, the MCAP storage plugin, or `rerun` installed. Simulator, robot, target-workload, and viewer validation remain pending.
 
-The dedicated [ROS 2 middleware workflow](../.github/workflows/ros2-integration.yml) provisions Humble and Jazzy container images and runs a separate job for each of `rmw_fastrtps_cpp` and `rmw_cyclonedds_cpp`. Each job uploads environment metadata and raw test output. Until those jobs have completed successfully for the exact revision, they are configured coverage, not a passing result; even a passing job is only a generated-String smoke test and does not by itself qualify a production deployment.
+The dedicated [ROS 2 middleware workflow](../.github/workflows/ros2-integration.yml) provisions Humble and Jazzy container images and runs a separate job for each of `rmw_fastrtps_cpp` and `rmw_cyclonedds_cpp`. Each job uploads environment metadata and raw test output. The four jobs passed for commit `409728010cd10ffeae91b57c7008dfc16865b6ec` in [workflow run 48969344413](https://github.com/darshan-stack/ros2-trace/actions/runs/48969344413). This is generated-String smoke-test evidence only and does not by itself qualify a production deployment.
 
 ## Opt-in ROS 2/RMW integration test
 
