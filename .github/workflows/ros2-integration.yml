@@ -1,0 +1,73 @@
+name: ROS 2 middleware integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ros2-rmw:
+    name: ${{ matrix.ros_distro }} / ${{ matrix.rmw }}
+    runs-on: ubuntu-latest
+    container:
+      image: ros:${{ matrix.ros_distro }}-ros-base
+    strategy:
+      fail-fast: false
+      matrix:
+        ros_distro: [humble, jazzy]
+        rmw: [rmw_fastrtps_cpp, rmw_cyclonedds_cpp]
+    steps:
+      - name: Install ROS 2 recording, message, and RMW packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git \
+            python3-venv \
+            ros-${ROS_DISTRO}-rosbag2 \
+            ros-${ROS_DISTRO}-rosbag2-storage-mcap \
+            ros-${ROS_DISTRO}-std-msgs \
+            ros-${ROS_DISTRO}-rmw-fastrtps-cpp \
+            ros-${ROS_DISTRO}-rmw-cyclonedds-cpp
+          rm -rf /var/lib/apt/lists/*
+      - uses: actions/checkout@v4
+      - name: Install ros2-trace and test dependencies
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e '.[dev,mcap]'
+      - name: Run real ROS 2 middleware integration
+        env:
+          RMW_IMPLEMENTATION: ${{ matrix.rmw }}
+          ROS2_TRACE_RUN_REAL_INTEGRATION: "1"
+          ROS_DOMAIN_ID: "177"
+        run: |
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          set -o pipefail
+          evidence="artifacts/ros-integration/${ROS_DISTRO}-${RMW_IMPLEMENTATION}"
+          mkdir -p "$evidence"
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "ros_distro=${ROS_DISTRO}"
+            echo "rmw_implementation=${RMW_IMPLEMENTATION}"
+            echo "os_arch=$(uname -srm)"
+            echo "python=$(.venv/bin/python --version)"
+            echo "rosbag2_prefix=$(ros2 pkg prefix rosbag2)"
+            echo "mcap_plugin_prefix=$(ros2 pkg prefix rosbag2_storage_mcap)"
+            echo "rmw_prefix=$(ros2 pkg prefix "${RMW_IMPLEMENTATION}")"
+            dpkg-query -W -f='${Package}=${Version}\n' \
+              "ros-${ROS_DISTRO}-rosbag2" \
+              "ros-${ROS_DISTRO}-rosbag2-storage-mcap" \
+              "ros-${ROS_DISTRO}-rmw-fastrtps-cpp" \
+              "ros-${ROS_DISTRO}-rmw-cyclonedds-cpp" || true
+          } | tee "$evidence/environment.txt"
+          .venv/bin/python -m pytest -q -s tests/integration/test_real_ros2.py 2>&1 | tee "$evidence/pytest.log"
+      - name: Upload integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ros2-${{ matrix.ros_distro }}-${{ matrix.rmw }}
+          path: artifacts/ros-integration
+          if-no-files-found: ignore

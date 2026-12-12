@@ -9,7 +9,7 @@ CLI arguments
    └── start ros2 bag record --storage mcap
           ├── record.log captures rosbag2 stdout/stderr
           ├── optional telemetry thread writes host-telemetry.jsonl
-          ├── Ctrl+C or duration sends SIGINT for a clean flush
+          ├── Ctrl+C, SIGTERM, or duration sends SIGINT for a clean flush
           └── final run.json records status and artifact inventory
 
 run directory ── replay ──> ros2 bag play ──> active ROS 2 graph
@@ -23,6 +23,7 @@ inference producer ── event CLI ──> inference-events.jsonl
 
 - `ros2_trace.cli` parses arguments and presents concise user-facing results.
 - `ros2_trace.core` validates inputs, invokes external programs, writes manifests, inventories artifacts, and compares capture metadata.
+- MCAP topic/count summaries use the optional `mcap` Python package; base recording remains dependency-free.
 - `run.json` is the portable run-level metadata contract. The bag itself stays in `bag/`.
 - `record.log` preserves rosbag2 output for failures and operational debugging.
 - `telemetry.py` samples best-effort Linux host metrics when telemetry is enabled.
@@ -35,6 +36,7 @@ External commands are launched with argument arrays and `shell=False`. Paths are
 ```text
 <run-dir>/
 ├── run.json
+├── run-config.json              # optional normalized request config
 ├── record.log
 ├── host-telemetry.jsonl       # optional
 ├── inference-events.jsonl     # optional
@@ -49,20 +51,23 @@ External commands are launched with argument arrays and `shell=False`. Paths are
 - `run_id`, `status`, `started_at`, `finished_at`, `elapsed_seconds`, `stop_reason`, and `return_code`.
 - `storage_id` and a relative `bag_path`.
 - `host_context`, optional telemetry settings/result, and the inference-event sidecar path.
+- Optional `run_context` fields for robot/experiment IDs, source revision, labels, and operator metadata. With `--config`, the normalized config is saved as `run-config.json` and inventoried as a `run_config` artifact.
 - `recording.topics`, `recording.all_topics`, `recording.use_sim_time`, and requested duration.
-- Exact ros2 command arguments and the artifact paths, kinds, and byte sizes. Sidecars appear in the same inventory.
+- Exact `ros2` command arguments and the artifact paths, kinds, and byte sizes. Sidecars appear in the same inventory.
 
-Timestamps are UTC ISO 8601 strings. The artifact list is a size inventory, not a cryptographic integrity manifest. The checked-in [run manifest schema](../schemas/run-v1.schema.json), [host telemetry schema](../schemas/host-telemetry-v1.schema.json), and [inference event schema](../schemas/inference-event-v1.schema.json) define the on-disk contracts. Schema changes that break consumers require a schema-version increment.
+Timestamps are UTC ISO 8601 strings. The artifact list is a size inventory, not a cryptographic integrity manifest. The checked-in [run manifest schema](../schemas/run-v1.schema.json), [run config schema](../schemas/run-config-v1.schema.json), [host telemetry schema](../schemas/host-telemetry-v1.schema.json), and [inference event schema](../schemas/inference-event-v1.schema.json) define the on-disk contracts. Additive optional manifest fields remain compatible; schema changes that break consumers require a schema-version increment.
 
 ## Timestamp model
 
 The recorder stores source messages in MCAP through rosbag2. Host telemetry and inference event time use host wall-clock UTC and monotonic clocks. An inference input timestamp is stored as supplied, without an assumed unit conversion or clock relationship. These JSONL sidecars are timestamped but are not yet loaded as Rerun overlays. The recorder does not rewrite message headers or synchronize clocks. Sensor `header.stamp`, ROS simulation time, and bag log/receive time may represent different clocks. See [timestamps.md](timestamps.md).
 
+`validate` checks run status, safe artifact paths, artifact presence and byte sizes, and required bag metadata/MCAP segments. Its optional SHA-256 hashes cover only the artifact files listed in the manifest and add file-reading I/O. `summarize` uses MCAP summary statistics when present and scans messages if statistics are unavailable; it reports MCAP log times, not sensor/source time.
+
 ## Failure handling
 
 - Missing or conflicting topic selection fails before rosbag2 starts.
 - An existing output directory is rejected to protect prior data.
-- A duration stop or Ctrl+C sends SIGINT to the rosbag2 process group on POSIX systems, then waits for a bounded flush period.
+- A duration stop, Ctrl+C, or SIGTERM sends SIGINT to the rosbag2 process group on POSIX systems, then waits for a bounded flush period. SIGTERM is recorded as `termination_signal` after rosbag2 exits and the final manifest is written.
 - A manifest is atomically replaced at start and completion.
 - Event appends and final manifest/artifact inventory are serialized with a per-run advisory lock on Linux.
 - A capture is marked complete only if rosbag2 returned acceptably and the bag contains metadata and at least one MCAP file.

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "topics": [
+    "/camera/image_raw",
+    "/tf",
+    "/tf_static",
+    "/odom",
+    "/joint_states",
+    "/diagnostics"
+  ],
+  "use_sim_time": false,
+  "duration_seconds": 30,
+  "qos_overrides_file": null,
+  "storage_config_file": null,
+  "robot_id": null,
+  "experiment_id": null,
+  "source_revision": null,
+  "labels": ["example"],
+  "metadata": {}
+}

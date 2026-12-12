@@ -29,3 +29,5 @@ When enabled, `host-telemetry.jsonl` records sample wall-clock UTC, Unix nanosec
 ## Viewer behavior
 
 `ros2-trace view` passes the MCAP segments to Rerun. The current Rerun importer retains MCAP log and publish times as distinct timelines when present. Message-type conversion and available fields depend on the schema embedded in the MCAP and Rerun's decoder support. Check the source file and the viewer's decoder behavior when a custom type does not appear as an expected visualization.
+
+`ros2-trace summarize` reports MCAP `log_time` bounds and per-topic message counts. It uses summary statistics when present and otherwise scans message records. The reported log-time values are nanoseconds and must not be substituted for a message's sensor `header.stamp`, ROS simulation time, or host wall-clock time.

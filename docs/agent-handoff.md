@@ -37,15 +37,17 @@ The current project does not control a robot, upload data, diagnose controller c
 
 The CLI currently supports:
 
-- `record`: selected topics or `--all`, MCAP output through `ros2 bag record`, duration or Ctrl+C stop, optional QoS and storage configuration, and optional host telemetry.
+- `record`: selected topics or `--all`, MCAP output through `ros2 bag record`, duration/Ctrl+C/SIGTERM graceful stop, optional QoS and storage configuration, optional host telemetry, and a validated JSON `--config` option.
 - `inspect`: display run metadata or delegate bag information to ROS 2.
 - `replay`: publish a run or bag into the active ROS graph.
 - `view`: open MCAP segments in the Rerun CLI.
 - `compare`: compare manifest settings and artifact sizes. It does not compare signal values or task outcomes.
+- `validate`: read-only artifact inventory, path, presence, and size checks; optional `--sha256` hashes saved artifact files but does not parse MCAP records.
+- `summarize`: optional `mcap`-backed topic counts and MCAP log-time bounds; uses summary statistics when present and scans when statistics are absent.
 - `doctor`: report tool availability.
 - `event`: append one low-volume inference event while a run manifest has `status: recording`.
 
-A run directory contains `run.json`, `record.log`, a `bag/` directory, and optional JSONL sidecars. Host telemetry records Linux aggregate CPU percentage, memory totals, free disk, thermal-zone readings, wall-clock UTC, and host monotonic time. Unavailable readings use null or an empty list. These readings are best-effort host-wide values, not process-level usage or calibrated device-health measurements.
+A run directory contains `run.json`, `record.log`, a `bag/` directory, optional `run-config.json`, and optional JSONL sidecars. Config-driven runs preserve normalized capture settings and optional robot/experiment IDs, source revision, labels, and operator metadata. Host telemetry records Linux aggregate CPU percentage, memory totals, free disk, thermal-zone readings, wall-clock UTC, and host monotonic time. Unavailable readings use null or an empty list. These readings are best-effort host-wide values, not process-level usage or calibrated device-health measurements.
 
 The inference event sidecar records model ID, latency, status, host wall-clock and monotonic event time, and an optional input timestamp. The input timestamp's unit and clock source are supplied by the producer. The `event` CLI starts a process for each event. It is for low-rate summaries, not per-frame logging. Neither JSONL sidecar is currently overlaid in Rerun.
 
@@ -56,21 +58,25 @@ A Linux advisory lock serializes event appends with final manifest and artifact 
 | Path | Role |
 |---|---|
 | `src/ros2_trace/cli.py` | Argument parsing and command dispatch. |
-| `src/ros2_trace/core.py` | Topic validation, rosbag2 process lifecycle, manifest operations, event writes, replay, inspection, and comparison. |
+| `src/ros2_trace/core.py` | Topic validation, rosbag2 process lifecycle, manifest operations, event writes, replay, inspection, validation, MCAP summaries, and comparison. |
+| `src/ros2_trace/config.py` | Dependency-free JSON run-config loading and validation. |
 | `src/ros2_trace/telemetry.py` | Linux host context and optional telemetry JSONL writer. |
 | `tests/test_core.py` | Core validation, artifact inventory, events, and lock behavior. |
 | `tests/test_cli_smoke.py` | End-to-end CLI coverage with fake `ros2` and `rerun` executables. |
 | `tests/test_telemetry.py` | Host telemetry sampling coverage. |
 | `tests/test_schemas.py` | JSON Schema validation for run and sidecar records. |
+| `tests/test_config.py`, `tests/test_validation.py`, `tests/test_mcap_summary.py` | Config loader, structural validation, and MCAP summary tests. |
 | `schemas/run-v1.schema.json` | Run manifest contract. |
+| `schemas/run-config-v1.schema.json` | Versioned run configuration contract. |
+| `schemas/run-config-v1.schema.json` | Versioned run configuration contract. |
 | `schemas/host-telemetry-v1.schema.json` | Host telemetry JSONL record contract. |
 | `schemas/inference-event-v1.schema.json` | Inference JSONL record contract. |
 | `.github/workflows/ci.yml` | GitHub Actions test, lint, and wheel build on Python 3.10–3.12. |
-| `docs/` | User setup, architecture, timestamps, troubleshooting, roadmap, and this handoff guide. |
+| `docs/` | User setup, architecture, timestamps, troubleshooting, support matrix, roadmap, and this handoff guide. |
 
 ## Set up the development environment
 
-The package requires Python 3.10 or newer. The Python package has no runtime dependencies. ROS 2 and Rerun are external programs. Development extras install pytest, Ruff, and JSON Schema validation.
+The package requires Python 3.10 or newer. The base package has no Python runtime dependencies; MCAP summaries require the optional `mcap` extra. ROS 2 and Rerun are external programs. Development extras install pytest, Ruff, JSON Schema validation, and the MCAP parser used by summary tests.
 
 ```bash
 python3 -m venv .venv

@@ -28,7 +28,7 @@
     "elapsed_seconds": { "type": ["number", "null"], "minimum": 0 },
     "stop_reason": {
       "type": ["string", "null"],
-      "enum": ["process_exit", "duration_reached", "user_interrupt", "startup_error", null]
+      "enum": ["process_exit", "duration_reached", "user_interrupt", "termination_signal", "startup_error", null]
     },
     "return_code": { "type": ["integer", "null"] },
     "storage_id": { "const": "mcap" },
@@ -69,6 +69,18 @@
       "additionalProperties": true
     },
     "inference_events_path": { "type": "string" },
+    "run_config_path": { "type": ["string", "null"] },
+    "run_context": {
+      "type": ["object", "null"],
+      "properties": {
+        "robot_id": { "type": ["string", "null"] },
+        "experiment_id": { "type": ["string", "null"] },
+        "source_revision": { "type": ["string", "null"] },
+        "labels": { "type": "array", "items": { "type": "string" } },
+        "metadata": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
     "recording": {
       "type": "object",
       "required": [
@@ -99,7 +111,7 @@
           "path": { "type": "string" },
           "size_bytes": { "type": "integer", "minimum": 0 },
           "kind": {
-            "enum": ["mcap", "rosbag2_metadata", "host_telemetry", "inference_events"]
+            "enum": ["mcap", "rosbag2_metadata", "host_telemetry", "inference_events", "run_config"]
           }
         },
         "additionalProperties": true

@@ -10,5 +10,6 @@ dist/
 .coverage
 htmlcov/
 runs/
+artifacts/
 *.mcap
 *.rrd

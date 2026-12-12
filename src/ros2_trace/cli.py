@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
+from .config import load_run_config
 from .core import (
     TraceError,
     append_inference_event,
@@ -17,6 +19,8 @@ from .core import (
     read_topics_file,
     record_run,
     replay,
+    summarize_mcap,
+    validate_run,
 )
 
 
@@ -25,8 +29,8 @@ def _positive_float(value: str) -> float:
         number = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("must be a number") from exc
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than zero")
     return number
 
 
@@ -35,8 +39,8 @@ def _nonnegative_float(value: str) -> float:
         number = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("must be a number") from exc
-    if number < 0:
-        raise argparse.ArgumentTypeError("must be zero or greater")
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite number that is zero or greater")
     return number
 
 
@@ -44,6 +48,9 @@ def _record_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParse
     record = subparsers.add_parser("record", help="record topics to a new MCAP run directory")
     record.add_argument(
         "--output", "-o", required=True, type=Path, help="new run directory; never overwritten"
+    )
+    record.add_argument(
+        "--config", type=Path, help="versioned JSON run configuration file"
     )
     record.add_argument(
         "--topic", action="append", default=[], help="topic to record; repeat for multiple topics"
@@ -107,6 +114,21 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
 
+    validate = subparsers.add_parser(
+        "validate", help="check run files against the manifest and optional checksums"
+    )
+    validate.add_argument("path", type=Path, help="ros2-trace run directory")
+    validate.add_argument(
+        "--sha256", action="store_true", help="hash each inventoried artifact (adds disk I/O)"
+    )
+
+    summarize = subparsers.add_parser(
+        "summarize", help="report MCAP topics, message counts, and log-time bounds"
+    )
+    summarize.add_argument(
+        "path", type=Path, help="run directory, rosbag2 bag directory, or MCAP file"
+    )
+
     event = subparsers.add_parser(
         "event", help="append one inference event to an active run (not for per-frame logging)"
     )
@@ -126,14 +148,36 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _record(args: argparse.Namespace) -> int:
     topics = list(args.topic)
+    run_configuration = None
+    if args.config:
+        if (
+            topics
+            or args.topics_file
+            or args.all_topics
+            or args.use_sim_time
+            or args.duration is not None
+            or args.qos_overrides
+            or args.storage_config
+        ):
+            raise TraceError("Use --config without inline topic, time, QoS, or storage options")
+        run_configuration = load_run_config(args.config)
+        topics = run_configuration["topics"]
+        args.all_topics = run_configuration["all_topics"]
+        args.use_sim_time = run_configuration["use_sim_time"]
+        args.duration = run_configuration["duration_seconds"]
+        qos_config = run_configuration["qos_overrides_file"]
+        storage_config = run_configuration["storage_config_file"]
+        qos_path = Path(qos_config) if qos_config else None
+        storage_path = Path(storage_config) if storage_config else None
+    else:
+        qos_path = args.qos_overrides.expanduser().resolve() if args.qos_overrides else None
+        storage_path = args.storage_config.expanduser().resolve() if args.storage_config else None
     if args.topics_file:
         topics.extend(read_topics_file(args.topics_file.expanduser().resolve()))
     if args.all_topics and (topics or args.topics_file):
         raise TraceError("Use --all or explicit topics, not both")
     if not args.all_topics and not topics:
         raise TraceError("Pass --topic, --topics-file, or --all")
-    qos_path = args.qos_overrides.expanduser().resolve() if args.qos_overrides else None
-    storage_path = args.storage_config.expanduser().resolve() if args.storage_config else None
     print(
         f"Recording to {args.output.expanduser().resolve()} (Ctrl+C stops and flushes the bag)...",
         flush=True,
@@ -147,6 +191,7 @@ def _record(args: argparse.Namespace) -> int:
         qos_overrides=qos_path,
         storage_config=storage_path,
         host_telemetry_interval=args.telemetry_interval if args.host_telemetry else None,
+        run_configuration=run_configuration,
     )
     print(f"Run {manifest['run_id']}: {manifest['status']}")
     print(f"Directory: {args.output.expanduser().resolve()}")
@@ -177,6 +222,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "compare":
             print(json.dumps(compare_runs(args.baseline, args.candidate), indent=2, sort_keys=True))
+            return 0
+        if args.command == "validate":
+            result = validate_run(args.path, sha256=args.sha256)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["valid"] else 1
+        if args.command == "summarize":
+            print(json.dumps(summarize_mcap(args.path), indent=2, sort_keys=True))
             return 0
         if args.command == "event":
             event = append_inference_event(

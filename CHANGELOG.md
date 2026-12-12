@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Gracefully finalize recording runs after SIGTERM and preserve the termination reason.
+- Add versioned JSON run configs with saved settings and optional experiment provenance.
+- Add read-only artifact validation with opt-in SHA-256 checksums.
+- Add optional MCAP topic/message-count/log-time summaries through the `mcap` extra.
+- Add an opt-in real ROS 2/RMW record, validate, summarize, and replay integration test.
+- Add a per-RMW integration matrix runner and opt-in ROS publisher baseline/capture benchmark harness.
+
 ## 0.1.0 — Initial MVP
 
 - Record selected ROS 2 topics or all discovered topics to MCAP through rosbag2.

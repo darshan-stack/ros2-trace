@@ -37,6 +37,10 @@ A publisher/subscriber QoS mismatch can prevent recording. Pass a rosbag2 QoS ov
 
 Inspect `run.json` and `record.log`. Confirm the output directory was new, the rosbag2 process had permission to write there, the plugin loaded, and the stop was graceful. `ros2-trace` preserves failed run directories; it does not delete or overwrite them. Use a new output path for the next attempt.
 
+## Service manager sends SIGTERM
+
+While recording in the main thread, `ros2-trace` treats SIGTERM as a request to stop: it sends SIGINT to rosbag2, waits for its bounded flush period, inventories available artifacts, and writes a final manifest with `stop_reason: "termination_signal"`. A forced kill (SIGKILL), power loss, or abrupt interpreter failure cannot run this finalization path; such a run may retain `status: "recording"` and must be treated as incomplete. The tool does not repair or overwrite it automatically.
+
 ## Playback appears to move the robot
 
 `ros2-trace replay` republishes messages into the active ROS graph. Controllers may respond to commands. Test replay in a simulator, a separate ROS domain, or a graph with control subscribers disconnected. Do not assume a recorded bag is passive.

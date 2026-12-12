@@ -1,4 +1,8 @@
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,11 +13,14 @@ from ros2_trace.core import (
     TraceError,
     _artifact_inventory,
     _run_lock,
+    _signal_process,
     append_inference_event,
     build_record_command,
     compare_runs,
     load_manifest,
     read_topics_file,
+    record_run,
+    replay,
     resolve_bag_path,
 )
 
@@ -50,6 +57,19 @@ def test_record_command_requires_exactly_one_topic_mode(tmp_path: Path) -> None:
 def test_record_command_rejects_option_injection(tmp_path: Path) -> None:
     with pytest.raises(TraceError, match="Invalid topic"):
         build_record_command(tmp_path / "bag", ["--all"], all_topics=False)
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf"), float("-inf")])
+def test_record_run_rejects_non_finite_duration(tmp_path: Path, duration: float) -> None:
+    with pytest.raises(TraceError, match="finite number"):
+        record_run(tmp_path / "run", ["/tf"], all_topics=False, duration=duration)
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf"), float("-inf")])
+def test_replay_rejects_non_finite_rate(tmp_path: Path, rate: float) -> None:
+    with pytest.raises(TraceError, match="finite number"):
+        replay(tmp_path / "missing", rate=rate)
 
 
 def test_read_topics_file_ignores_comments_and_deduplicates(tmp_path: Path) -> None:
@@ -255,3 +275,60 @@ def test_inference_append_waits_for_manifest_finalization_lock(tmp_path: Path) -
         with pytest.raises(TraceError, match="while a run is recording"):
             future.result(timeout=2)
     assert not (run_dir / "inference-events.jsonl").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc and POSIX process-group behavior")
+def test_signal_process_escalates_after_flush_timeout(tmp_path: Path) -> None:
+    ready = tmp_path / "ready"
+    child_pid_file = tmp_path / "child-pid"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, pathlib, signal, sys, time\n"
+            "child = os.fork()\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "if child == 0:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))\n"
+            "    while True: time.sleep(1)\n"
+            "while True: time.sleep(1)\n",
+            str(ready),
+            str(child_pid_file),
+        ],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(200):
+            if ready.exists() or process.poll() is not None:
+                break
+            time.sleep(0.01)
+        for _ in range(200):
+            if child_pid_file.exists() or process.poll() is not None:
+                break
+            time.sleep(0.01)
+        assert ready.is_file()
+        child_pid = int(child_pid_file.read_text())
+
+        return_code = _signal_process(process, timeout=0.05)
+
+        assert return_code == -signal.SIGTERM
+        assert process.poll() == -signal.SIGTERM
+        for _ in range(100):
+            try:
+                state = Path(f"/proc/{child_pid}/stat").read_text().split()[2]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("recording child process remained alive after forced shutdown")
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if process.poll() is None:
+            process.wait()

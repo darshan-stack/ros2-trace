@@ -14,6 +14,7 @@ This is an early, single-machine developer tool. It does not upload recordings, 
 - Compares run metadata and recording sizes. This is metadata comparison only, not a signal-level or task-quality comparison.
 - Optionally samples Linux host CPU, memory, free disk, and thermal-zone values to a timestamped JSONL sidecar.
 - Accepts low-volume inference events with model ID, latency, status, and an optional input timestamp.
+- Accepts a versioned JSON run configuration with capture settings and optional experiment provenance.
 
 ## Requirements
 
@@ -21,8 +22,9 @@ This is an early, single-machine developer tool. It does not upload recordings, 
 - The MCAP storage plugin for the installed ROS 2 distribution: `ros-$ROS_DISTRO-rosbag2-storage-mcap`.
 - Python 3.10 or newer.
 - Rerun is optional and only needed for the `view` command. Install with `python -m pip install rerun-sdk`.
+- MCAP topic summaries are optional; install with `python -m pip install 'ros2-trace[mcap]'`.
 
-The tool itself has no Python runtime dependencies. ROS 2 and Rerun remain external tools.
+The base tool has no Python runtime dependencies. The optional `mcap` extra powers topic summaries; ROS 2 and Rerun remain external tools.
 
 ## Install from a checkout
 
@@ -67,12 +69,22 @@ ros2-trace record -o runs/pick-002 \
   --topic /diagnostics
 ```
 
+For repeatable captures, edit `examples/run-config.json` and pass it with `--config`:
+
+```bash
+ros2-trace record -o runs/pick-003 --config examples/run-config.json
+```
+
+The config is validated before `rosbag2` starts. Relative QoS and storage-config paths are resolved from the config file's directory. The normalized config is saved as `run-config.json` inside the run and included in the artifact inventory; robot/experiment IDs, labels, source revision, and operator metadata are copied to the manifest. Keep metadata non-sensitive: it is stored with the run and may identify equipment or experiments. See [the config schema](schemas/run-config-v1.schema.json).
+
 Press Ctrl+C to stop early. Each run is written to a new directory; existing output directories are never overwritten.
 
 Inspect, visualize, and replay a completed run:
 
 ```bash
 ros2-trace inspect runs/pick-001
+ros2-trace validate runs/pick-001
+ros2-trace summarize runs/pick-001
 ros2-trace view runs/pick-001
 ros2-trace replay runs/pick-001 --rate 1.0
 ```
@@ -113,8 +125,10 @@ Keep the message's sensor timestamp (commonly `header.stamp`) distinct from bag 
 | Command | Purpose |
 |---|---|
 | `ros2-trace doctor` | Check ROS 2 command availability and report optional viewers/tools. |
-| `ros2-trace record ...` | Create a new MCAP run directory and manifest. |
+| `ros2-trace record ...` | Create a new MCAP run directory and manifest; optionally use `--config FILE`. |
 | `ros2-trace inspect PATH` | Print run manifest information; for a raw ROS 2 bag, delegate to `ros2 bag info`. |
+| `ros2-trace validate PATH [--sha256]` | Check manifest status, artifact presence and sizes; optionally hash inventoried files. |
+| `ros2-trace summarize PATH` | Report MCAP topics, message counts, and MCAP log-time bounds (requires the `mcap` extra). |
 | `ros2-trace view PATH` | Open MCAP file(s) using `rerun`. |
 | `ros2-trace replay PATH` | Play a run or bag into the sourced ROS 2 graph. |
 | `ros2-trace compare LEFT RIGHT` | Compare capture metadata and artifact byte sizes. |
@@ -129,6 +143,8 @@ Options and exact syntax are available with `ros2-trace --help` and `ros2-trace 
 - [Timestamp and synchronization model](docs/timestamps.md)
 - [Troubleshooting and safety](docs/troubleshooting.md)
 - [Roadmap](docs/roadmap.md)
+- [Support and validation matrix](docs/support-matrix.md)
+- [Real ROS validation and performance benchmark runbook](docs/ros-validation-and-benchmarks.md)
 - [AI agent handoff and end-to-end build plan](docs/agent-handoff.md)
 
 ## Development and tests
@@ -140,6 +156,14 @@ ruff check .
 ```
 
 The automated CLI smoke test uses a fake `ros2` executable, so it can validate command construction, graceful stop, manifest creation, and viewer invocation without a ROS installation. It does not replace a real-robot or simulator test. See [getting started](docs/getting-started.md#real-ros-2-smoke-test) before recording robot data.
+
+An opt-in integration test exercises real ROS 2/RMW record, MCAP validation/summary, and replay when run in a sourced and isolated ROS environment. It is skipped by default; see the [integration test instructions](docs/support-matrix.md#opt-in-ros-2rmw-integration-test). No ROS distribution or RMW is considered qualified until its results are recorded there.
+
+The dedicated [ROS middleware GitHub Actions workflow](.github/workflows/ros2-integration.yml) provisions Humble and Jazzy and runs the smoke test under Fast DDS and Cyclone DDS, saving environment details and raw logs as CI artifacts. This adds real middleware regression coverage, but is not a production support claim: sensor QoS, representative hardware/workloads, loss and overhead thresholds, low-disk behavior, and recovery still require target-environment qualification.
+
+`validate` is a read-only structural check. It does not parse MCAP records, verify topic counts, or establish message integrity. `--sha256` hashes the files in the saved artifact inventory (MCAP segments, rosbag metadata, and any inventoried sidecars/config) and can add substantial I/O for large runs.
+
+`summarize` uses the optional `mcap` Python package to report topics, per-topic message counts, and log-time bounds from MCAP summary indexes when available; files without indexes are scanned. Reported times are MCAP log times, not sensor timestamps or evidence that clocks are synchronized.
 
 ## Safety and privacy
 

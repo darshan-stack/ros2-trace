@@ -16,10 +16,10 @@ The first release favors an end-to-end, testable local workflow over a broad fea
 
 ## 0.2 — Reproducible run context and data validation
 
-- Add robot identifier, git revision, experiment labels, and a configurable metadata file.
-- Add a validated run-config file and strict schema migration tests.
-- Add MCAP summary extraction and topic/message-count reporting.
-- Add bag validation and checksum options, with a clear performance cost.
+- [x] Add robot identifier, source revision, experiment labels, and operator metadata to run context.
+- [x] Add a validated versioned JSON run-config file and schema validation tests.
+- [x] Add read-only run artifact validation and opt-in SHA-256 checksums with explicit I/O cost.
+- [x] Add optional MCAP summary extraction and topic/message-count reporting; structural validation remains a separate file-level check.
 
 ## 0.3 — Physical-AI diagnostics
 

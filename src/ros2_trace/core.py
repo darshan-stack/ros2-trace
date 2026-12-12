@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -25,6 +26,10 @@ except ImportError:  # pragma: no cover - ROS 2 target is Linux.
 
 SCHEMA_VERSION = 1
 MANIFEST_NAME = "run.json"
+
+
+class _TerminationRequested(Exception):
+    """Raised by the temporary SIGTERM handler to stop rosbag2 cleanly."""
 
 
 class TraceError(RuntimeError):
@@ -156,6 +161,7 @@ def _artifact_inventory(bag_dir: Path, run_dir: Path) -> list[dict[str, Any]]:
                 }
             )
     sidecars = {
+        "run-config.json": "run_config",
         "host-telemetry.jsonl": "host_telemetry",
         "inference-events.jsonl": "inference_events",
     }
@@ -187,12 +193,49 @@ def _signal_process(process: subprocess.Popen[bytes], timeout: float = 10.0) -> 
     try:
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        process.terminate()
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            process.terminate()
         try:
-            return process.wait(timeout=3.0)
+            return_code = process.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
-            process.kill()
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.kill()
             return process.wait()
+        if os.name == "posix":
+            # The CLI can exit while a recorder descendant remains in its session.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return return_code
+
+
+@contextmanager
+def _handle_sigterm() -> Iterator[None]:
+    """Turn SIGTERM into a catchable request while recording on the main thread."""
+    def request_stop(_signum: int, _frame: Any) -> None:
+        raise _TerminationRequested()
+
+    try:
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, request_stop)
+    except ValueError:  # Signal handlers can only be changed by the main thread.
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 def record_run(
@@ -204,13 +247,14 @@ def record_run(
     qos_overrides: Path | None = None,
     storage_config: Path | None = None,
     host_telemetry_interval: float | None = None,
+    run_configuration: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Record a ROS 2 run and leave an immutable run directory plus manifest."""
     topics = _validated_topics(topics)
     if all_topics == bool(topics):
         raise TraceError("Choose exactly one of explicit topics or --all")
-    if duration is not None and duration <= 0:
-        raise TraceError("--duration must be greater than zero")
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        raise TraceError("--duration must be a finite number greater than zero")
     if host_telemetry_interval is not None and not 0.1 <= host_telemetry_interval <= 3600:
         raise TraceError("--telemetry-interval must be between 0.1 and 3600 seconds")
     for optional_file, label in (
@@ -225,6 +269,8 @@ def record_run(
         raise TraceError(f"Output already exists; refusing to overwrite: {run_dir}")
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir()
+    if run_configuration is not None:
+        atomic_write_json(run_dir / "run-config.json", run_configuration)
     bag_dir = run_dir / "bag"
     command = build_record_command(
         bag_dir, topics, all_topics, use_sim_time, qos_overrides, storage_config
@@ -258,6 +304,15 @@ def record_run(
             "qos_overrides_file": str(qos_overrides.resolve()) if qos_overrides else None,
             "storage_config_file": str(storage_config.resolve()) if storage_config else None,
         },
+        "run_context": (
+            {
+                key: run_configuration.get(key)
+                for key in ("robot_id", "experiment_id", "source_revision", "labels", "metadata")
+            }
+            if run_configuration is not None
+            else None
+        ),
+        "run_config_path": "run-config.json" if run_configuration is not None else None,
         "command": command,
         "artifacts": [],
     }
@@ -283,17 +338,21 @@ def record_run(
             )
             stop_reason = "process_exit"
             try:
-                if duration is None:
-                    return_code = process.wait()
-                else:
-                    try:
-                        return_code = process.wait(timeout=duration)
-                    except subprocess.TimeoutExpired:
-                        stop_reason = "duration_reached"
-                        return_code = _signal_process(process)
+                with _handle_sigterm():
+                    if duration is None:
+                        return_code = process.wait()
+                    else:
+                        try:
+                            return_code = process.wait(timeout=duration)
+                        except subprocess.TimeoutExpired:
+                            stop_reason = "duration_reached"
+                            return_code = _signal_process(process)
             except KeyboardInterrupt:
                 interrupted = True
                 stop_reason = "user_interrupt"
+                return_code = _signal_process(process)
+            except _TerminationRequested:
+                stop_reason = "termination_signal"
                 return_code = _signal_process(process)
     except OSError as exc:
         with log_path.open("a", encoding="utf-8") as log_stream:
@@ -308,7 +367,7 @@ def record_run(
         bag_ready = any(item["kind"] == "rosbag2_metadata" for item in artifacts) and any(
             item["kind"] == "mcap" for item in artifacts
         )
-        requested_stop = interrupted or stop_reason == "duration_reached"
+        requested_stop = interrupted or stop_reason in {"duration_reached", "termination_signal"}
         acceptable_exit = return_code == 0 or (
             requested_stop and return_code in (-signal.SIGINT, 130)
         )
@@ -419,9 +478,89 @@ def mcap_files(path: Path) -> list[Path]:
     return files
 
 
+def summarize_mcap(path: Path) -> dict[str, Any]:
+    """Read topic counts and log-time bounds from MCAP summary data or a scan."""
+    try:
+        from mcap.reader import make_reader
+    except ImportError as exc:  # pragma: no cover - exercised without the optional extra.
+        raise TraceError(
+            "MCAP summary requires the optional dependency; install ros2-trace[mcap]"
+        ) from exc
+
+    file_summaries: list[dict[str, Any]] = []
+    for file_path in mcap_files(path):
+        topic_counts: dict[str, int] = {}
+        first_log_time: int | None = None
+        last_log_time: int | None = None
+        message_count = 0
+        try:
+            with file_path.open("rb") as stream:
+                reader = make_reader(stream, validate_crcs=True)
+                summary = reader.get_summary()
+                if summary is not None and summary.statistics is not None:
+                    statistics = summary.statistics
+                    message_count = statistics.message_count
+                    first_log_time = statistics.message_start_time if message_count else None
+                    last_log_time = statistics.message_end_time if message_count else None
+                    for channel_id, channel in summary.channels.items():
+                        count = statistics.channel_message_counts.get(channel_id, 0)
+                        topic_counts[channel.topic] = topic_counts.get(channel.topic, 0) + count
+                else:
+                    for _schema, channel, message in reader.iter_messages():
+                        message_count += 1
+                        topic_counts[channel.topic] = topic_counts.get(channel.topic, 0) + 1
+                        first_log_time = (
+                            message.log_time
+                            if first_log_time is None
+                            else min(first_log_time, message.log_time)
+                        )
+                        last_log_time = (
+                            message.log_time
+                            if last_log_time is None
+                            else max(last_log_time, message.log_time)
+                        )
+        except Exception as exc:
+            raise TraceError(f"Cannot summarize MCAP file {file_path}: {exc}") from exc
+
+        file_summaries.append(
+            {
+                "path": str(file_path),
+                "size_bytes": file_path.stat().st_size,
+                "message_count": message_count,
+                "log_time_start_ns": first_log_time,
+                "log_time_end_ns": last_log_time,
+                "topics": [
+                    {"name": topic, "message_count": count}
+                    for topic, count in sorted(topic_counts.items())
+                ],
+            }
+        )
+
+    populated_starts = [
+        item["log_time_start_ns"]
+        for item in file_summaries
+        if item["log_time_start_ns"] is not None
+    ]
+    populated_ends = [
+        item["log_time_end_ns"] for item in file_summaries if item["log_time_end_ns"] is not None
+    ]
+    return {
+        "kind": "mcap_summary",
+        "source": "mcap_log_time",
+        "message_count": sum(item["message_count"] for item in file_summaries),
+        "log_time_start_ns": min(populated_starts) if populated_starts else None,
+        "log_time_end_ns": max(populated_ends) if populated_ends else None,
+        "files": file_summaries,
+        "note": (
+            "Times are MCAP log times in nanoseconds; they are not sensor header stamps or proof "
+            "of clock synchronization."
+        ),
+    }
+
+
 def replay(path: Path, rate: float = 1.0, loop: bool = False) -> int:
-    if rate <= 0:
-        raise TraceError("Playback rate must be greater than zero")
+    if not math.isfinite(rate) or rate <= 0:
+        raise TraceError("Playback rate must be a finite number greater than zero")
     bag_dir = resolve_bag_path(path)
     if not shutil.which("ros2"):
         raise TraceError("ROS 2 CLI ('ros2') is not on PATH. Source your ROS 2 setup.bash first.")
@@ -468,6 +607,108 @@ def inspect_run(path: Path) -> dict[str, Any]:
             "rosbag_info": result.stdout.strip(),
         }
     raise TraceError(f"No run manifest, rosbag2 bag, or MCAP file found at {path}")
+
+
+def validate_run(path: Path, sha256: bool = False) -> dict[str, Any]:
+    """Check run artifact presence, path safety, sizes, and optionally file hashes."""
+    run_dir = path.expanduser().resolve()
+    manifest = load_manifest(run_dir)
+    errors: list[str] = []
+    warnings: list[str] = []
+    if manifest.get("status") != "complete":
+        errors.append(f"run status is {manifest.get('status')!r}, not 'complete'")
+
+    bag_path = manifest.get("bag_path")
+    if not isinstance(bag_path, str) or not bag_path:
+        raise TraceError("Run manifest has an invalid bag_path")
+    bag_dir = (run_dir / bag_path).resolve()
+    try:
+        bag_dir.relative_to(run_dir)
+    except ValueError as exc:
+        raise TraceError("Manifest bag path points outside the run directory") from exc
+    if not bag_dir.is_dir():
+        errors.append("bag directory is missing")
+
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise TraceError("Run manifest artifacts must be an array")
+    expected_paths: set[str] = set()
+    checksums: dict[str, str] = {}
+    checked_count = 0
+    for artifact in artifacts:
+        if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
+            errors.append("manifest contains an invalid artifact entry")
+            continue
+        relative_path = artifact["path"]
+        relative = Path(relative_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            errors.append(f"artifact path is not a safe relative path: {relative_path}")
+            continue
+        artifact_path = run_dir / relative
+        resolved_path = artifact_path.resolve()
+        try:
+            resolved_path.relative_to(run_dir)
+        except ValueError:
+            errors.append(f"artifact path escapes run directory: {relative_path}")
+            continue
+        current_path = run_dir
+        path_is_symlink = False
+        for component in relative.parts:
+            current_path = current_path / component
+            if current_path.is_symlink():
+                path_is_symlink = True
+                break
+        if path_is_symlink:
+            errors.append(f"artifact is a symlink: {relative_path}")
+            continue
+        if not resolved_path.is_file():
+            errors.append(f"artifact is missing: {relative_path}")
+            continue
+        expected_paths.add(Path(relative_path).as_posix())
+        actual_size = resolved_path.stat().st_size
+        if isinstance(artifact.get("size_bytes"), bool) or artifact.get(
+            "size_bytes"
+        ) != actual_size:
+            errors.append(
+                f"artifact size changed: {relative_path} "
+                f"(manifest {artifact.get('size_bytes')!r}, actual {actual_size})"
+            )
+        if sha256:
+            digest = hashlib.sha256()
+            with resolved_path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            checksums[Path(relative_path).as_posix()] = digest.hexdigest()
+        checked_count += 1
+
+    actual_artifacts = _artifact_inventory(bag_dir, run_dir) if bag_dir.is_dir() else []
+    actual_paths = {item["path"] for item in actual_artifacts}
+    for missing in sorted(expected_paths - actual_paths):
+        errors.append(f"artifact is no longer inventoried on disk: {missing}")
+    for extra in sorted(actual_paths - expected_paths):
+        warnings.append(f"artifact is present but absent from the saved inventory: {extra}")
+    if not any(item["kind"] == "rosbag2_metadata" for item in actual_artifacts):
+        errors.append("bag metadata.yaml is missing")
+    if not any(item["kind"] == "mcap" for item in actual_artifacts):
+        errors.append("no MCAP segment is present")
+
+    result: dict[str, Any] = {
+        "kind": "run_validation",
+        "run_id": manifest.get("run_id"),
+        "status": manifest.get("status"),
+        "valid": not errors,
+        "checked_artifact_count": checked_count,
+        "checksum_algorithm": "sha256" if sha256 else None,
+        "errors": errors,
+        "warnings": warnings,
+        "note": (
+            "This checks file presence, safe paths, manifest sizes, and optional checksums; "
+            "it does not parse MCAP messages or verify topic counts."
+        ),
+    }
+    if sha256:
+        result["sha256"] = checksums
+    return result
 
 
 def compare_runs(left_path: Path, right_path: Path) -> dict[str, Any]:

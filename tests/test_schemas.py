@@ -57,6 +57,14 @@ def test_run_manifest_schema_accepts_telemetry_and_event_artifacts() -> None:
                 "time_source": "host_wall_clock_utc",
             },
             "inference_events_path": "inference-events.jsonl",
+            "run_config_path": "run-config.json",
+            "run_context": {
+                "robot_id": "robot-7",
+                "experiment_id": "trial-2",
+                "source_revision": "abc123",
+                "labels": ["nightly"],
+                "metadata": {"trial": 2},
+            },
             "recording": {
                 "topics": ["/camera/image"],
                 "all_topics": False,
@@ -78,9 +86,40 @@ def test_run_manifest_schema_accepts_telemetry_and_event_artifacts() -> None:
                     "size_bytes": 50,
                     "kind": "inference_events",
                 },
+                {"path": "run-config.json", "size_bytes": 250, "kind": "run_config"},
             ],
         },
     )
+
+
+def test_run_config_schema_accepts_reproducible_capture_context() -> None:
+    _validate(
+        "run-config-v1.schema.json",
+        {
+            "schema_version": 1,
+            "topics": ["/camera/image", "/tf"],
+            "use_sim_time": False,
+            "duration_seconds": 10,
+            "qos_overrides_file": "qos.yaml",
+            "storage_config_file": None,
+            "robot_id": "robot-7",
+            "experiment_id": "pick-1",
+            "source_revision": "abc123",
+            "labels": ["baseline"],
+            "metadata": {"operator_note": "non-sensitive", "trial": 1},
+        },
+    )
+
+
+def test_run_config_schema_rejects_ambiguous_topic_selection() -> None:
+    schema = _load_schema("run-config-v1.schema.json")
+    validator_for(schema).check_schema(schema)
+    errors = list(
+        Draft202012Validator(schema).iter_errors(
+            {"schema_version": 1, "topics": ["/tf"], "all_topics": True}
+        )
+    )
+    assert errors
 
 
 def test_host_telemetry_schema_accepts_missing_readings() -> None:

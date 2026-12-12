@@ -31,6 +31,12 @@ Install Rerun only if you want the synchronized viewer:
 python -m pip install rerun-sdk
 ```
 
+Install the optional MCAP parser for topic/message-count summaries:
+
+```bash
+python -m pip install 'ros2-trace[mcap]'
+```
+
 Check the environment:
 
 ```bash
@@ -68,6 +74,8 @@ ros2-trace record -o runs/smoke-001 \
 
 For simulation, add `--use-sim-time` and include `/clock` if your setup publishes it. The command stops rosbag2 with an interrupt signal so it can flush the MCAP and metadata. If no duration is given, press Ctrl+C to stop.
 
+For repeatable settings, edit `examples/run-config.json` and run `ros2-trace record -o runs/smoke-config --config examples/run-config.json`. A config selects either explicit `topics` or `all_topics: true`, not both. Relative QoS/storage paths are relative to the config file. Config keys and values are strict and versioned; operator metadata must be non-sensitive. The normalized config is copied into the run directory and inventoried so settings remain reviewable even if the source config changes.
+
 A successful run should contain:
 
 ```text
@@ -84,6 +92,8 @@ Check the result:
 
 ```bash
 ros2-trace inspect runs/smoke-001
+ros2-trace validate runs/smoke-001
+ros2-trace summarize runs/smoke-001
 mcap info runs/smoke-001/bag/*.mcap   # optional MCAP CLI
 ```
 
@@ -135,7 +145,9 @@ The CI tests use fake executables and do not require ROS 2. Before using on a ro
 3. Start a simulator or a safe source of ROS messages.
 4. Run a 5-second capture to a new folder.
 5. Confirm `run.json` says `complete`, `metadata.yaml` and MCAP files exist, and `ros2 bag info runs/smoke-001/bag` succeeds.
-6. Open the MCAP with Rerun and verify topic names and timestamps.
-7. Replay only in a simulator or isolated ROS graph and confirm the expected topics appear.
+6. Run `ros2-trace validate runs/smoke-001`; optionally add `--sha256` when the extra read I/O is acceptable. This checks saved artifact inventory, presence, and sizes, but does not parse MCAP messages or validate topic counts.
+7. If the optional `mcap` extra is installed, run `ros2-trace summarize runs/smoke-001` and compare the reported topics, counts, and log-time bounds with the test workload.
+8. Open the MCAP with Rerun and verify topic names and timestamps.
+9. Replay only in a simulator or isolated ROS graph and confirm the expected topics appear.
 
 Write down the simulator/robot and sensor clock configuration when sharing real-hardware test results. Host provenance is recorded in `run.json`; telemetry is system-wide and best-effort.
