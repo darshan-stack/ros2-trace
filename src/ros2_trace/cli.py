@@ -151,6 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard.add_argument(
         "--open-browser", action="store_true", help="open the dashboard in the default browser"
     )
+    dashboard.add_argument(
+        "--workspace",
+        type=Path,
+        help="ROS workspace/source root to scan read-only for Behavior Tree XML and RViz configs",
+    )
 
     subparsers.add_parser("doctor", help="check ROS 2, rosbag2, MCAP CLI, and Rerun availability")
     return parser
@@ -253,7 +258,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "dashboard":
             if not 1 <= args.port <= 65535:
                 raise TraceError("Dashboard port must be between 1 and 65535")
-            serve_dashboard(args.path, port=args.port, open_browser=args.open_browser)
+            serve_dashboard(
+                args.path,
+                port=args.port,
+                open_browser=args.open_browser,
+                workspace=args.workspace,
+            )
             return 0
         if args.command == "doctor":
             result = check_environment()

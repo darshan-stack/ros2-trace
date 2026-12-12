@@ -37,6 +37,15 @@ The first release favors an end-to-end, testable local workflow over a broad fea
 
 The first dashboard is a loopback-only reader, not a remote service. It does not modify or upload runs. MCAP content counts and rates require the optional `mcap` dependency; preflight visibility is a point-in-time observation of the active shell's ROS graph.
 
+### System model — source and runtime evidence
+
+- [x] Build a union of requested, MCAP-observed, Behavior Tree XML, and RViz-config topic references, retaining provenance for each reference.
+- [x] Show BT action/control steps and RViz displays as configured resources, distinct from runtime ROS process nodes.
+- [x] Add an on-demand, read-only snapshot of live node publishers, subscribers, services, and actions.
+- [x] Keep dynamic topic substitutions explicit as unresolved references; never infer the active ROS graph from static files.
+
+Static source scanning requires an explicit `--workspace` path and the optional `graph` extra for YAML/RViz. The live graph view requires a sourced ROS 2 environment. Neither source file declarations nor a current graph snapshot is retroactive proof of what ran during a recorded bag.
+
 ## Later research
 
 - A plugin API for middleware and hardware communication adapters, including low-latency transport integration and measured latency/loss tests.

@@ -25,8 +25,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff>=0.6", "jsonschema>=4.22", "mcap>=1.2"]
+dev = ["pytest>=8.0", "ruff>=0.6", "jsonschema>=4.22", "mcap>=1.2", "PyYAML>=6.0"]
 mcap = ["mcap>=1.2"]
+graph = ["PyYAML>=6.0"]
 benchmark = ["mcap>=1.2", "psutil>=5.9"]
 
 [project.scripts]

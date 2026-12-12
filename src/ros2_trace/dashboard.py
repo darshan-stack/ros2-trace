@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .core import TraceError, resolve_bag_path, summarize_mcap, validate_run
+from .system_map import build_system_map, live_ros_graph
 
 _SUMMARY_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
 _SUMMARY_CACHE_LOCK = Lock()
@@ -354,11 +355,19 @@ def _preflight(requested_topics: list[str]) -> dict[str, Any]:
     return info
 
 
-def serve_dashboard(root: Path, port: int = 8765, open_browser: bool = False) -> None:
+def serve_dashboard(
+    root: Path,
+    port: int = 8765,
+    open_browser: bool = False,
+    workspace: Path | None = None,
+) -> None:
     """Serve the read-only dashboard on IPv4 loopback only."""
     root = root.expanduser().resolve()
     if not root.is_dir():
         raise TraceError(f"Run folder root does not exist or is not a directory: {root}")
+    workspace = workspace.expanduser().resolve() if workspace else None
+    if workspace is not None and not workspace.is_dir():
+        raise TraceError(f"Workspace root does not exist or is not a directory: {workspace}")
     page = files("ros2_trace").joinpath("dashboard.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -413,6 +422,18 @@ def serve_dashboard(root: Path, port: int = 8765, open_browser: bool = False) ->
                     run_path = _safe_run_path(root, query.get("key", [""])[0])
                     self._send(
                         200, _json_bytes(_run_detail(run_path)), "application/json; charset=utf-8"
+                    )
+                elif parsed.path == "/api/system-map":
+                    run_key = query.get("key", [""])[0]
+                    detail = _run_detail(_safe_run_path(root, run_key)) if run_key else None
+                    self._send(
+                        200,
+                        _json_bytes(build_system_map(workspace, detail)),
+                        "application/json; charset=utf-8",
+                    )
+                elif parsed.path == "/api/graph/live":
+                    self._send(
+                        200, _json_bytes(live_ros_graph()), "application/json; charset=utf-8"
                     )
                 elif parsed.path == "/api/preflight":
                     requested = [
