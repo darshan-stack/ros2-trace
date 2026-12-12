@@ -39,6 +39,7 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -e '.[dev,mcap]'
       - name: Run real ROS 2 middleware integration
+        shell: bash
         env:
           RMW_IMPLEMENTATION: ${{ matrix.rmw }}
           ROS2_TRACE_RUN_REAL_INTEGRATION: "1"

@@ -291,7 +291,10 @@ def test_signal_process_escalates_after_flush_timeout(tmp_path: Path) -> None:
             "pathlib.Path(sys.argv[1]).touch()\n"
             "if child == 0:\n"
             "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "    pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))\n"
+            "    child_pid_path = pathlib.Path(sys.argv[2])\n"
+            "    temporary_path = child_pid_path.with_suffix('.tmp')\n"
+            "    temporary_path.write_text(str(os.getpid()))\n"
+            "    temporary_path.replace(child_pid_path)\n"
             "    while True: time.sleep(1)\n"
             "while True: time.sleep(1)\n",
             str(ready),
