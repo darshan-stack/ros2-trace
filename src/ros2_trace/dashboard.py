@@ -15,7 +15,14 @@ from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .core import TraceError, mcap_files, resolve_bag_path, summarize_mcap, validate_run
+from .core import (
+    TraceError,
+    mcap_files,
+    resolve_bag_path,
+    summarize_mcap,
+    summarize_pointcloud_mcap,
+    validate_run,
+)
 from .system_map import build_system_map, live_ros_graph
 
 _SUMMARY_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
@@ -338,6 +345,84 @@ def _is_point_cloud2_type(message_type: str) -> bool:
     return normalized.rstrip("_") == "sensor_msgs/pointcloud2"
 
 
+def _lidar_run_evidence(detail: dict[str, Any]) -> dict[str, Any]:
+    cloud_topics = [topic for topic in detail.get("topics", []) if topic.get("point_cloud")]
+    topic_rows = {topic["name"]: topic for topic in detail.get("topics", [])}
+    tf_topics = sorted(
+        name
+        for name in ("/tf", "/tf_static")
+        if topic_rows.get(name, {}).get("message_count", 0) > 0
+    )
+    if not cloud_topics:
+        return {
+            "available": True,
+            "topics": [],
+            "tf_topics": tf_topics,
+            "tf_available": bool(tf_topics),
+            "error": None,
+        }
+    try:
+        result = summarize_pointcloud_mcap(Path(detail["run_directory"]))
+    except (TraceError, OSError) as exc:
+        return {
+            "available": False,
+            "topics": [],
+            "tf_topics": tf_topics,
+            "tf_available": bool(tf_topics),
+            "error": str(exc),
+        }
+    expected_names = {topic["name"] for topic in cloud_topics}
+    return {
+        "available": True,
+        "topics": [topic for topic in result["topics"] if topic["name"] in expected_names],
+        "tf_topics": tf_topics,
+        "tf_available": bool(tf_topics),
+        "note": result["note"],
+        "error": None,
+    }
+
+
+def _lidar_comparison(left_detail: dict[str, Any], right_detail: dict[str, Any]) -> dict[str, Any]:
+    left = _lidar_run_evidence(left_detail)
+    right = _lidar_run_evidence(right_detail)
+    left_topics = {topic["name"]: topic for topic in left["topics"]}
+    right_topics = {topic["name"]: topic for topic in right["topics"]}
+    metrics = (
+        "message_count",
+        "mean_message_size_bytes",
+        "max_message_size_bytes",
+        "mcap_log_rate_hz",
+        "mean_intra_segment_log_time_gap_ns",
+        "max_intra_segment_log_time_gap_ns",
+    )
+    topic_comparisons = []
+    for name in sorted(set(left_topics) | set(right_topics)):
+        left_topic, right_topic = left_topics.get(name), right_topics.get(name)
+        values = {}
+        for metric in metrics:
+            left_value = left_topic.get(metric) if left_topic else None
+            right_value = right_topic.get(metric) if right_topic else None
+            values[metric] = {
+                "left": left_value,
+                "right": right_value,
+                "delta_right_minus_left": right_value - left_value
+                if left_value is not None and right_value is not None
+                else None,
+            }
+        topic_comparisons.append({"name": name, "metrics": values})
+    notes = sorted(
+        {evidence.get("note") for evidence in (left, right) if evidence.get("note")}
+    )
+    return {
+        "left": left,
+        "right": right,
+        "topics": topic_comparisons,
+        "tf_available": {"left": left["tf_available"], "right": right["tf_available"]},
+        "tf_topics": {"left": left["tf_topics"], "right": right["tf_topics"]},
+        "note": " ".join(notes),
+    }
+
+
 def _preflight(requested_topics: list[str]) -> dict[str, Any]:
     ros2 = shutil.which("ros2")
     info: dict[str, Any] = {
@@ -506,6 +591,7 @@ def serve_dashboard(
                     right_path = _safe_run_path(root, query.get("right", [""])[0])
                     left, right = _run_detail(left_path), _run_detail(right_path)
                     lm, rm = left["manifest"], right["manifest"]
+                    lidar_comparison = _lidar_comparison(left, right)
                     lt = {
                         item["name"]: item["message_count"]
                         for item in left["topics"]
@@ -574,6 +660,7 @@ def serve_dashboard(
                             }
                             for topic in sorted(set(lt) | set(rt))
                         },
+                        "lidar_comparison": lidar_comparison,
                         "settings": [
                             {
                                 "name": key,

@@ -37,6 +37,17 @@ The first release favors an end-to-end, testable local workflow over a broad fea
 
 The first dashboard is a loopback-only reader, not a remote service. It does not modify or upload runs. MCAP content counts and rates require the optional `mcap` dependency; preflight visibility is a point-in-time observation of the active shell's ROS graph.
 
+### LiDAR visualization and comparison
+
+- [x] Identify PointCloud2 topics from MCAP schemas and open a selected run in Rerun.
+- [x] Compare PointCloud2 message counts, serialized payload sizes, MCAP log-time rate and within-segment gaps across runs.
+- [x] Report whether `/tf` and `/tf_static` messages are present in each run.
+- [ ] Deserialize PointCloud2 to inspect `frame_id`, point fields, empty/malformed payloads, and required TF frame coverage.
+- [ ] Add user-configurable quality thresholds and validate them against representative real LiDAR recordings.
+- [ ] Compare point geometry only for explicitly controlled scenes, timing, and coordinate frames.
+
+The current LiDAR comparison scans PointCloud2 MCAP records only when runs are compared. It uses MCAP log time, not sensor header time. Payload bytes are compared without decoding CDR point data, and TF topic presence is only a topic-level check.
+
 ### System model — source and runtime evidence
 
 - [x] Build a union of requested, MCAP-observed, Behavior Tree XML, and RViz-config topic references, retaining provenance for each reference.

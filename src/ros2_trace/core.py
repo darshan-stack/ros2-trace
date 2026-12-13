@@ -568,6 +568,161 @@ def summarize_mcap(path: Path) -> dict[str, Any]:
     }
 
 
+def summarize_pointcloud_mcap(path: Path) -> dict[str, Any]:
+    """Measure PointCloud2 payload sizes and MCAP log-time gaps without decoding CDR fields."""
+    try:
+        from mcap.reader import make_reader
+    except ImportError as exc:  # pragma: no cover - exercised without the optional extra.
+        raise TraceError(
+            "PointCloud2 summary requires the optional dependency; install ros2-trace[mcap]"
+        ) from exc
+
+    totals: dict[str, dict[str, Any]] = {}
+    for file_path in mcap_files(path):
+        per_file: dict[str, dict[str, Any]] = {}
+        try:
+            with file_path.open("rb") as stream:
+                reader = make_reader(stream, validate_crcs=True)
+                summary = reader.get_summary()
+                if summary is None:
+                    messages = reader.iter_messages()
+                else:
+                    point_topics = {
+                        channel.topic
+                        for channel in summary.channels.values()
+                        if (schema := summary.schemas.get(channel.schema_id)) is not None
+                        and _is_pointcloud2_schema(schema.name)
+                    }
+                    if not point_topics:
+                        continue
+                    messages = reader.iter_messages(topics=point_topics)
+                for schema, channel, message in messages:
+                    if schema is None or not _is_pointcloud2_schema(schema.name):
+                        continue
+                    item = per_file.setdefault(
+                        channel.topic,
+                        {
+                            "message_count": 0,
+                            "serialized_bytes": 0,
+                            "min_message_size_bytes": None,
+                            "max_message_size_bytes": 0,
+                            "first_log_time_ns": None,
+                            "last_log_time_ns": None,
+                            "gap_count": 0,
+                            "gap_total_ns": 0,
+                            "max_gap_ns": 0,
+                            "previous_log_time_ns": None,
+                        },
+                    )
+                    payload_size = len(message.data)
+                    item["message_count"] += 1
+                    item["serialized_bytes"] += payload_size
+                    item["min_message_size_bytes"] = (
+                        payload_size
+                        if item["min_message_size_bytes"] is None
+                        else min(item["min_message_size_bytes"], payload_size)
+                    )
+                    item["max_message_size_bytes"] = max(
+                        item["max_message_size_bytes"], payload_size
+                    )
+                    if item["first_log_time_ns"] is None:
+                        item["first_log_time_ns"] = message.log_time
+                    previous = item["previous_log_time_ns"]
+                    if previous is not None:
+                        gap = message.log_time - previous
+                        item["gap_count"] += 1
+                        item["gap_total_ns"] += gap
+                        item["max_gap_ns"] = max(item["max_gap_ns"], gap)
+                    item["previous_log_time_ns"] = message.log_time
+                    item["last_log_time_ns"] = message.log_time
+        except Exception as exc:
+            raise TraceError(f"Cannot inspect PointCloud2 messages in {file_path}: {exc}") from exc
+
+        for topic, sample in per_file.items():
+            total = totals.setdefault(
+                topic,
+                {
+                    "message_count": 0,
+                    "serialized_bytes": 0,
+                    "min_message_size_bytes": None,
+                    "max_message_size_bytes": 0,
+                    "first_log_time_ns": None,
+                    "last_log_time_ns": None,
+                    "gap_count": 0,
+                    "gap_total_ns": 0,
+                    "max_gap_ns": 0,
+                    "segment_count": 0,
+                },
+            )
+            total["message_count"] += sample["message_count"]
+            total["serialized_bytes"] += sample["serialized_bytes"]
+            total["min_message_size_bytes"] = (
+                sample["min_message_size_bytes"]
+                if total["min_message_size_bytes"] is None
+                else min(total["min_message_size_bytes"], sample["min_message_size_bytes"])
+            )
+            total["max_message_size_bytes"] = max(
+                total["max_message_size_bytes"], sample["max_message_size_bytes"]
+            )
+            total["first_log_time_ns"] = min(
+                value
+                for value in (total["first_log_time_ns"], sample["first_log_time_ns"])
+                if value is not None
+            )
+            total["last_log_time_ns"] = max(
+                value
+                for value in (total["last_log_time_ns"], sample["last_log_time_ns"])
+                if value is not None
+            )
+            total["gap_count"] += sample["gap_count"]
+            total["gap_total_ns"] += sample["gap_total_ns"]
+            total["max_gap_ns"] = max(total["max_gap_ns"], sample["max_gap_ns"])
+            total["segment_count"] += 1
+
+    topics = []
+    for topic, item in sorted(totals.items()):
+        span = item["last_log_time_ns"] - item["first_log_time_ns"]
+        topics.append(
+            {
+                "name": topic,
+                "message_count": item["message_count"],
+                "serialized_bytes": item["serialized_bytes"],
+                "mean_message_size_bytes": round(
+                    item["serialized_bytes"] / item["message_count"], 3
+                ),
+                "min_message_size_bytes": item["min_message_size_bytes"],
+                "max_message_size_bytes": item["max_message_size_bytes"],
+                "mcap_log_rate_hz": round(item["message_count"] / (span / 1e9), 3)
+                if span > 0
+                else None,
+                "segment_count": item["segment_count"],
+                "intra_segment_gap_count": item["gap_count"],
+                "mean_intra_segment_log_time_gap_ns": round(
+                    item["gap_total_ns"] / item["gap_count"], 3
+                )
+                if item["gap_count"]
+                else None,
+                "max_intra_segment_log_time_gap_ns": item["max_gap_ns"]
+                if item["gap_count"]
+                else None,
+            }
+        )
+    return {
+        "topics": topics,
+        "note": (
+            "Payload sizes are serialized MCAP message bytes. Gaps use adjacent MCAP log times "
+            "within each segment, not sensor header stamps. PointCloud2 fields, frame IDs, and "
+            "point data are not decoded."
+        ),
+    }
+
+
+def _is_pointcloud2_schema(name: str) -> bool:
+    normalized = name.strip().casefold().replace("::", "/")
+    normalized = normalized.replace("/msg/dds_/", "/").replace("/msg/", "/")
+    return normalized.rstrip("_") == "sensor_msgs/pointcloud2"
+
+
 def replay(path: Path, rate: float = 1.0, loop: bool = False) -> int:
     if not math.isfinite(rate) or rate <= 0:
         raise TraceError("Playback rate must be a finite number greater than zero")

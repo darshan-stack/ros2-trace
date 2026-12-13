@@ -36,6 +36,7 @@ run folders + optional source workspace ── dashboard (127.0.0.1, read-only)
 - The dashboard's optional live graph query calls `ros2 node list` and bounded `ros2 node info` commands only after a user request. It is a snapshot of the current graph and is kept separate from run-time MCAP evidence.
 - MCAP summaries retain channel schema names per topic. The run detail marks recognized `sensor_msgs/msg/PointCloud2` types and exposes a user-triggered launch into the external Rerun application when its CLI is installed.
 - The dashboard viewer route is a bounded JSON POST that requires a loopback Host and matching HTTP Origin. It accepts only a selected run key, resolves it under the configured run root, rejects symlinked or escaping MCAP paths, and invokes `rerun` with an argument array. The viewer is not embedded in the dashboard, and the route does not modify run data.
+- The selected-run comparison streams PointCloud2 records to measure serialized payload sizes and within-segment MCAP log-time gaps, then reports conventional `/tf` and `/tf_static` topic presence. It does not deserialize ROS CDR fields, inspect frame IDs or cloud contents, or claim a required transform is available.
 
 External commands are launched with argument arrays and `shell=False`. Paths are resolved before recording. Existing run directories are never overwritten.
 
