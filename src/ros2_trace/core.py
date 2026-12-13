@@ -133,7 +133,7 @@ def build_record_command(
     if all_topics:
         command.append("--all")
     else:
-        command.extend(["--topics", *_validated_topics(topics)])
+        command.extend(_validated_topics(topics))
     if use_sim_time:
         command.append("--use-sim-time")
     if qos_overrides:
@@ -490,6 +490,7 @@ def summarize_mcap(path: Path) -> dict[str, Any]:
     file_summaries: list[dict[str, Any]] = []
     for file_path in mcap_files(path):
         topic_counts: dict[str, int] = {}
+        topic_types: dict[str, set[str]] = {}
         first_log_time: int | None = None
         last_log_time: int | None = None
         message_count = 0
@@ -505,10 +506,15 @@ def summarize_mcap(path: Path) -> dict[str, Any]:
                     for channel_id, channel in summary.channels.items():
                         count = statistics.channel_message_counts.get(channel_id, 0)
                         topic_counts[channel.topic] = topic_counts.get(channel.topic, 0) + count
+                        schema = summary.schemas.get(channel.schema_id)
+                        if schema is not None and schema.name:
+                            topic_types.setdefault(channel.topic, set()).add(schema.name)
                 else:
-                    for _schema, channel, message in reader.iter_messages():
+                    for schema, channel, message in reader.iter_messages():
                         message_count += 1
                         topic_counts[channel.topic] = topic_counts.get(channel.topic, 0) + 1
+                        if schema is not None and schema.name:
+                            topic_types.setdefault(channel.topic, set()).add(schema.name)
                         first_log_time = (
                             message.log_time
                             if first_log_time is None
@@ -530,7 +536,11 @@ def summarize_mcap(path: Path) -> dict[str, Any]:
                 "log_time_start_ns": first_log_time,
                 "log_time_end_ns": last_log_time,
                 "topics": [
-                    {"name": topic, "message_count": count}
+                    {
+                        "name": topic,
+                        "message_count": count,
+                        "message_types": sorted(topic_types.get(topic, set())),
+                    }
                     for topic, count in sorted(topic_counts.items())
                 ],
             }

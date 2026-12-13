@@ -15,6 +15,9 @@ CLI arguments
 run directory ── replay ──> ros2 bag play ──> active ROS 2 graph
              └─ view ─────> Rerun CLI ──────> synchronized MCAP viewer
 inference producer ── event CLI ──> inference-events.jsonl
+run folders + optional source workspace ── dashboard (127.0.0.1, read-only)
+                                       ├── browse / detail / preflight / compare
+                                       └── system model: run + BT XML + RViz config + on-demand live graph
 ```
 
 `ros2-trace` is an orchestration and run-provenance layer. It does not implement ROS 2 transport, deserialize every ROS message, or replace rosbag2. MCAP remains the data file format and Rerun is the first visualization adapter.
@@ -28,6 +31,11 @@ inference producer ── event CLI ──> inference-events.jsonl
 - `record.log` preserves rosbag2 output for failures and operational debugging.
 - `telemetry.py` samples best-effort Linux host metrics when telemetry is enabled.
 - `inference-events.jsonl` stores low-volume inference summaries appended through the CLI.
+- `ros2_trace.dashboard` serves a dependency-free local read-only interface. The filesystem and `run.json` remain authoritative; it discovers direct child run folders and never writes to run data.
+- `ros2_trace.system_map` inventories Behavior Tree XML and RViz configuration when an explicit workspace root is provided. Literal topic references retain their source file and node/display context. Dynamic substitutions remain unresolved instead of being guessed.
+- The dashboard's optional live graph query calls `ros2 node list` and bounded `ros2 node info` commands only after a user request. It is a snapshot of the current graph and is kept separate from run-time MCAP evidence.
+- MCAP summaries retain channel schema names per topic. The run detail marks recognized `sensor_msgs/msg/PointCloud2` types and exposes a user-triggered launch into the external Rerun application when its CLI is installed.
+- The dashboard viewer route is a bounded JSON POST that requires a loopback Host and matching HTTP Origin. It accepts only a selected run key, resolves it under the configured run root, rejects symlinked or escaping MCAP paths, and invokes `rerun` with an argument array. The viewer is not embedded in the dashboard, and the route does not modify run data.
 
 External commands are launched with argument arrays and `shell=False`. Paths are resolved before recording. Existing run directories are never overwritten.
 
@@ -75,4 +83,4 @@ The recorder stores source messages in MCAP through rosbag2. Host telemetry and 
 
 ## Deliberately out of scope for the current release
 
-No dashboard server, cloud upload, robot control, hidden background daemon, automatic AI diagnosis, sensor synchronization correction, per-process/device-health collector, hardware-specific latency claim, Rerun sidecar overlay, or signal-level run comparison is included. The middleware and hardware-communication plugin API is also not implemented; it needs explicit transport boundaries and measured latency/loss tests before it can be trusted.
+No capture controls, cloud upload, robot control, hidden background daemon, automatic AI diagnosis, sensor synchronization correction, continuous per-process/device-health collection, hardware-specific latency claim, Rerun sidecar overlay, or signal-level run comparison is included. The read-only dashboard binds to loopback and does not expose a control interface. The middleware and hardware-communication plugin API is also not implemented; it needs explicit transport boundaries and measured latency/loss tests before it can be trusted.

@@ -22,6 +22,7 @@ from ros2_trace.core import (
     record_run,
     replay,
     resolve_bag_path,
+    summarize_mcap,
 )
 
 
@@ -40,7 +41,6 @@ def test_build_record_command_explicit_topics(tmp_path: Path) -> None:
         "mcap",
         "--output",
         str(tmp_path / "bag"),
-        "--topics",
         "/camera/image",
         "/tf",
         "--use-sim-time",
@@ -335,3 +335,28 @@ def test_signal_process_escalates_after_flush_timeout(tmp_path: Path) -> None:
             pass
         if process.poll() is None:
             process.wait()
+
+
+
+def test_summarize_mcap_includes_message_schema_types(tmp_path: Path) -> None:
+    writer_module = pytest.importorskip("mcap.writer")
+    path = tmp_path / "cloud.mcap"
+    with path.open("wb") as stream:
+        writer = writer_module.Writer(stream)
+        writer.start()
+        schema_id = writer.register_schema(
+            "sensor_msgs/msg/PointCloud2", "ros2msg", b"PointCloud2 schema"
+        )
+        channel_id = writer.register_channel("/lidar/points", "cdr", schema_id)
+        writer.add_message(channel_id, log_time=10, data=b"cloud", publish_time=10)
+        writer.finish()
+
+    result = summarize_mcap(path)
+
+    assert result["files"][0]["topics"] == [
+        {
+            "name": "/lidar/points",
+            "message_count": 1,
+            "message_types": ["sensor_msgs/msg/PointCloud2"],
+        }
+    ]

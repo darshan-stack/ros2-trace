@@ -41,8 +41,8 @@ def test_summarize_mcap_reports_channels_counts_and_log_time(tmp_path: Path) -> 
     assert summary["log_time_start_ns"] == 100
     assert summary["log_time_end_ns"] == 200
     assert summary["files"][0]["topics"] == [
-        {"name": "/odom", "message_count": 1},
-        {"name": "/tf", "message_count": 2},
+        {"name": "/odom", "message_count": 1, "message_types": ["example/msg/Value"]},
+        {"name": "/tf", "message_count": 2, "message_types": ["example/msg/Value"]},
     ]
 
 
