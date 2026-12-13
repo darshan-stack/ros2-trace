@@ -42,11 +42,12 @@ The first dashboard is a loopback-only reader, not a remote service. It does not
 - [x] Identify PointCloud2 topics from MCAP schemas and open a selected run in Rerun.
 - [x] Compare PointCloud2 message counts, serialized payload sizes, MCAP log-time rate and within-segment gaps across runs.
 - [x] Report whether `/tf` and `/tf_static` messages are present in each run.
-- [ ] Deserialize PointCloud2 to inspect `frame_id`, point fields, empty/malformed payloads, and required TF frame coverage.
+- [x] Decode standard PointCloud2 CDR metadata to inspect `frame_id`, point fields, empty clouds, malformed envelopes, and data/row bounds (without unpacking points).
+- [ ] Validate required TF frame coverage per cloud using decoded transform records and timestamp alignment.
 - [ ] Add user-configurable quality thresholds and validate them against representative real LiDAR recordings.
 - [ ] Compare point geometry only for explicitly controlled scenes, timing, and coordinate frames.
 
-The current LiDAR comparison scans PointCloud2 MCAP records only when runs are compared. It uses MCAP log time, not sensor header time. Payload bytes are compared without decoding CDR point data, and TF topic presence is only a topic-level check.
+The current LiDAR comparison scans PointCloud2 MCAP records only when runs are compared. It uses MCAP log time, not sensor header time. It checks standard CDR metadata and field/data bounds but does not decode point values or geometry. TF topic presence remains only a topic-level check.
 
 ### System model — source and runtime evidence
 

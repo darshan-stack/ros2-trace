@@ -409,7 +409,16 @@ def _lidar_comparison(left_detail: dict[str, Any], right_detail: dict[str, Any])
                 if left_value is not None and right_value is not None
                 else None,
             }
-        topic_comparisons.append({"name": name, "metrics": values})
+        topic_comparisons.append(
+            {
+                "name": name,
+                "metrics": values,
+                "validation": {
+                    "left": left_topic.get("pointcloud_validation") if left_topic else None,
+                    "right": right_topic.get("pointcloud_validation") if right_topic else None,
+                },
+            }
+        )
     notes = sorted(
         {evidence.get("note") for evidence in (left, right) if evidence.get("note")}
     )

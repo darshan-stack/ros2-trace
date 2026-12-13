@@ -110,21 +110,21 @@ def test_summarize_pointcloud_reports_payload_sizes_and_log_time_gaps(
 
     result = summarize_pointcloud_mcap(path)
 
-    assert result["topics"] == [
-        {
-            "name": "/lidar/points",
-            "message_count": 3,
-            "serialized_bytes": 9,
-            "mean_message_size_bytes": 3.0,
-            "min_message_size_bytes": 1,
-            "max_message_size_bytes": 5,
-            "mcap_log_rate_hz": 6_000_000.0,
-            "segment_count": 1,
-            "intra_segment_gap_count": 2,
-            "mean_intra_segment_log_time_gap_ns": 250.0,
-            "max_intra_segment_log_time_gap_ns": 400,
-        }
-    ]
+    topic = result["topics"][0]
+    assert topic["name"] == "/lidar/points"
+    assert topic["message_count"] == 3
+    assert topic["serialized_bytes"] == 9
+    assert topic["mean_message_size_bytes"] == 3.0
+    assert topic["min_message_size_bytes"] == 1
+    assert topic["max_message_size_bytes"] == 5
+    assert topic["mcap_log_rate_hz"] == 6_000_000.0
+    assert topic["segment_count"] == 1
+    assert topic["intra_segment_gap_count"] == 2
+    assert topic["mean_intra_segment_log_time_gap_ns"] == 250.0
+    assert topic["max_intra_segment_log_time_gap_ns"] == 400
+    assert topic["pointcloud_validation"]["malformed_message_count"] == 3
+    assert topic["pointcloud_validation"]["decoded_message_count"] == 0
+
 
 
 def test_summarize_cli_prints_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

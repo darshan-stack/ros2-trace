@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .pointcloud import decode_pointcloud2
 from .telemetry import HostTelemetryRecorder, host_context
 
 try:
@@ -83,8 +84,40 @@ def load_manifest(run_dir: Path) -> dict[str, Any]:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise TraceError(f"Cannot read run manifest {manifest_path}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("schema_version")) is not int
+        or data.get("schema_version") != SCHEMA_VERSION
+    ):
         raise TraceError(f"Unsupported or invalid manifest schema in {manifest_path}")
+    if not isinstance(data.get("run_id"), str) or not data["run_id"]:
+        raise TraceError(f"Run manifest has an invalid run_id in {manifest_path}")
+    status = data.get("status")
+    if not isinstance(status, str) or status not in {"recording", "complete", "failed"}:
+        raise TraceError(f"Run manifest has an invalid status in {manifest_path}")
+    if not isinstance(data.get("bag_path"), str) or not data["bag_path"]:
+        raise TraceError(f"Run manifest has an invalid bag_path in {manifest_path}")
+    if not isinstance(data.get("recording"), dict):
+        raise TraceError(f"Run manifest recording must be an object in {manifest_path}")
+    if "artifacts" in data:
+        if not isinstance(data["artifacts"], list):
+            raise TraceError(f"Run manifest artifacts must be an array in {manifest_path}")
+        for index, artifact in enumerate(data["artifacts"]):
+            if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
+                raise TraceError(f"Run manifest artifact {index} is invalid in {manifest_path}")
+            size = artifact.get("size_bytes")
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise TraceError(
+                    f"Run manifest artifact {index} has an invalid size_bytes in {manifest_path}"
+                )
+    if "topics" in data["recording"] and (
+        not isinstance(data["recording"]["topics"], list)
+        or any(not isinstance(topic, str) for topic in data["recording"]["topics"])
+    ):
+        raise TraceError(
+            "Run manifest recording topics must be an array of strings "
+            f"in {manifest_path}"
+        )
     required = {"run_id", "status", "started_at", "recording", "bag_path"}
     missing = sorted(required - data.keys())
     if missing:
@@ -612,8 +645,36 @@ def summarize_pointcloud_mcap(path: Path) -> dict[str, Any]:
                             "gap_total_ns": 0,
                             "max_gap_ns": 0,
                             "previous_log_time_ns": None,
+                            "decoded_message_count": 0,
+                            "malformed_message_count": 0,
+                            "issue_message_count": 0,
+                            "empty_cloud_count": 0,
+                            "frame_ids": set(),
+                            "frame_ids_truncated": False,
+                            "issue_counts": {},
+                            "sample_errors": [],
                         },
                     )
+                    try:
+                        cloud = decode_pointcloud2(message.data)
+                        item["decoded_message_count"] += 1
+                        if cloud.frame_id:
+                            if cloud.frame_id in item["frame_ids"]:
+                                pass
+                            elif len(item["frame_ids"]) < 32:
+                                item["frame_ids"].add(cloud.frame_id)
+                            else:
+                                item["frame_ids_truncated"] = True
+                        if cloud.point_count == 0:
+                            item["empty_cloud_count"] += 1
+                        if cloud.issues:
+                            item["issue_message_count"] += 1
+                            for issue in cloud.issues:
+                                item["issue_counts"][issue] = item["issue_counts"].get(issue, 0) + 1
+                    except ValueError as exc:
+                        item["malformed_message_count"] += 1
+                        if len(item["sample_errors"]) < 5:
+                            item["sample_errors"].append(str(exc))
                     payload_size = len(message.data)
                     item["message_count"] += 1
                     item["serialized_bytes"] += payload_size
@@ -652,6 +713,14 @@ def summarize_pointcloud_mcap(path: Path) -> dict[str, Any]:
                     "gap_total_ns": 0,
                     "max_gap_ns": 0,
                     "segment_count": 0,
+                    "decoded_message_count": 0,
+                    "malformed_message_count": 0,
+                    "issue_message_count": 0,
+                    "empty_cloud_count": 0,
+                    "frame_ids": set(),
+                    "frame_ids_truncated": False,
+                    "issue_counts": {},
+                    "sample_errors": [],
                 },
             )
             total["message_count"] += sample["message_count"]
@@ -678,6 +747,24 @@ def summarize_pointcloud_mcap(path: Path) -> dict[str, Any]:
             total["gap_total_ns"] += sample["gap_total_ns"]
             total["max_gap_ns"] = max(total["max_gap_ns"], sample["max_gap_ns"])
             total["segment_count"] += 1
+            for counter in (
+                "decoded_message_count",
+                "malformed_message_count",
+                "issue_message_count",
+                "empty_cloud_count",
+            ):
+                total[counter] += sample[counter]
+            for frame_id in sample["frame_ids"]:
+                if frame_id in total["frame_ids"]:
+                    continue
+                if len(total["frame_ids"]) < 32:
+                    total["frame_ids"].add(frame_id)
+                else:
+                    total["frame_ids_truncated"] = True
+            total["frame_ids_truncated"] |= sample["frame_ids_truncated"]
+            for issue, count in sample["issue_counts"].items():
+                total["issue_counts"][issue] = total["issue_counts"].get(issue, 0) + count
+            total["sample_errors"].extend(sample["sample_errors"][:5 - len(total["sample_errors"])])
 
     topics = []
     for topic, item in sorted(totals.items()):
@@ -705,14 +792,27 @@ def summarize_pointcloud_mcap(path: Path) -> dict[str, Any]:
                 "max_intra_segment_log_time_gap_ns": item["max_gap_ns"]
                 if item["gap_count"]
                 else None,
+                "pointcloud_validation": {
+                    "decoded_message_count": item["decoded_message_count"],
+                    "malformed_message_count": item["malformed_message_count"],
+                    "issue_message_count": item["issue_message_count"],
+                    "empty_cloud_count": item["empty_cloud_count"],
+                    "frame_ids": sorted(item["frame_ids"])[:32],
+                    "frame_id_count": len(item["frame_ids"]),
+                    "frame_ids_truncated": item["frame_ids_truncated"],
+                    "issue_counts": dict(sorted(item["issue_counts"].items())),
+                    "sample_errors": item["sample_errors"],
+                    "geometry_validated": False,
+                },
             }
         )
     return {
         "topics": topics,
         "note": (
-            "Payload sizes are serialized MCAP message bytes. Gaps use adjacent MCAP log times "
-            "within each segment, not sensor header stamps. PointCloud2 fields, frame IDs, and "
-            "point data are not decoded."
+            "PointCloud2 CDR envelopes, field bounds, frame IDs, empty clouds, "
+            "and data/row lengths "
+            "are checked. Point values and geometry are not decoded; no TF coverage, sensor-clock "
+            "alignment, or task-quality claim is made. Payload sizes and timing use MCAP evidence."
         ),
     }
 

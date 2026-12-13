@@ -360,3 +360,30 @@ def test_summarize_mcap_includes_message_schema_types(tmp_path: Path) -> None:
             "message_types": ["sensor_msgs/msg/PointCloud2"],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("recording", "artifacts", "message"),
+    [
+        ([], [], "recording must be an object"),
+        ({"topics": "not-an-array"}, [], "topics must be an array"),
+        ({}, [{"path": "bag/a.mcap", "size_bytes": True, "kind": "mcap"}], "invalid size_bytes"),
+    ],
+)
+def test_load_manifest_rejects_malformed_nested_data(
+    tmp_path: Path, recording, artifacts, message: str
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    payload = {
+        "schema_version": 1,
+        "run_id": "run",
+        "status": "complete",
+        "started_at": "now",
+        "recording": recording,
+        "bag_path": "bag",
+        "artifacts": artifacts,
+    }
+    (run_dir / "run.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(TraceError, match=message):
+        load_manifest(run_dir)

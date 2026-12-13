@@ -8,6 +8,7 @@ import math
 import sys
 from pathlib import Path
 
+from .ai_triage import DEFAULT_MODEL, explain_evidence
 from .config import load_run_config
 from .core import (
     TraceError,
@@ -20,6 +21,7 @@ from .core import (
     record_run,
     replay,
     summarize_mcap,
+    summarize_pointcloud_mcap,
     validate_run,
 )
 from .dashboard import serve_dashboard
@@ -122,6 +124,17 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument(
         "--sha256", action="store_true", help="hash each inventoried artifact (adds disk I/O)"
     )
+
+    analyze = subparsers.add_parser(
+        "analyze", help="analyze a run's structural, topic, and PointCloud2 evidence"
+    )
+    analyze.add_argument("path", type=Path, help="ros2-trace run directory")
+    analyze.add_argument(
+        "--ai",
+        action="store_true",
+        help="explicitly send minimized aggregate evidence to an AI API",
+    )
+    analyze.add_argument("--model", default=DEFAULT_MODEL, help="AI model name when --ai is used")
 
     summarize = subparsers.add_parser(
         "summarize", help="report MCAP topics, message counts, and log-time bounds"
@@ -245,6 +258,61 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "summarize":
             print(json.dumps(summarize_mcap(args.path), indent=2, sort_keys=True))
             return 0
+        if args.command == "analyze":
+            validation = validate_run(args.path)
+            summary = summarize_mcap(args.path)
+            pointcloud = summarize_pointcloud_mcap(args.path)
+            report = {
+                "validation": validation,
+                "summary": summary,
+                "pointcloud": pointcloud,
+                "interpretation_limits": [
+                    "Structural and message-layout evidence does not prove robot behavior "
+                    "or task quality.",
+                    "PointCloud2 point values and geometry are not decoded.",
+                    "MCAP log time is not sensor header time and does not prove clock "
+                    "synchronization.",
+                ],
+            }
+            if args.ai:
+                # Exclude raw paths, labels, host data, frame names, and recorded message content.
+                aggregate = {
+                    "structure_valid": validation["valid"],
+                    "artifact_error_count": len(validation["errors"]),
+                    "artifact_warning_count": len(validation["warnings"]),
+                    "message_count": summary["message_count"],
+                    "topic_count": len(
+                        {
+                            topic["name"]
+                            for file in summary["files"]
+                            for topic in file.get("topics", [])
+                        }
+                    ),
+                    "pointcloud_topics": [
+                        {
+                            "message_count": topic["message_count"],
+                            "decoded_count": topic["pointcloud_validation"][
+                                "decoded_message_count"
+                            ],
+                            "malformed_count": topic["pointcloud_validation"][
+                                "malformed_message_count"
+                            ],
+                            "issue_count": topic["pointcloud_validation"]["issue_message_count"],
+                            "empty_cloud_count": topic["pointcloud_validation"][
+                                "empty_cloud_count"
+                            ],
+                            "frame_id_count": topic["pointcloud_validation"]["frame_id_count"],
+                            "frame_ids_truncated": topic["pointcloud_validation"][
+                                "frame_ids_truncated"
+                            ],
+                        }
+                        for topic in pointcloud["topics"]
+                    ],
+                    "limits": report["interpretation_limits"],
+                }
+                report["ai_explanation"] = explain_evidence(aggregate, model=args.model)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0 if validation["valid"] else 1
         if args.command == "event":
             event = append_inference_event(
                 args.run,

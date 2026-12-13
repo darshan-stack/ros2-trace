@@ -12,6 +12,8 @@ This is an early, single-machine developer tool. It does not upload recordings, 
 - Replays the bag into the currently active ROS 2 graph.
 - Opens MCAP segments in [Rerun](https://rerun.io/) for synchronized visualization.
 - Compares run metadata and recording sizes. This is metadata comparison only, not a signal-level or task-quality comparison.
+- Validates standard PointCloud2 CDR envelopes and reports field/data bounds, frame IDs, empty clouds, and malformed-message counts without unpacking geometry.
+- Produces a local evidence report; an explicit `analyze --ai` opt-in can request an explanation from a configured OpenAI-compatible API using minimized aggregate evidence only.
 - Optionally samples Linux host CPU, memory, free disk, and thermal-zone values to a timestamped JSONL sidecar.
 - Accepts low-volume inference events with model ID, latency, status, and an optional input timestamp.
 - Accepts a versioned JSON run configuration with capture settings and optional experiment provenance.
@@ -129,11 +131,11 @@ python -m pip install -e '.[mcap]'
 python -m pip install rerun-sdk
 ```
 
-The `rerun` command must be on `PATH` when the dashboard starts. This launches Rerun; it does not embed a 3D canvas in the dashboard. Rerun reads the selected run's MCAP files and maps supported ROS 2 messages for visualization. Phase 1 detects topic types and opens runs; Phase 2 adds the run-to-run metrics described below. The tool still does not decode arbitrary custom messages, validate point-cloud contents, or overlay run telemetry. The launch endpoint accepts only a same-origin request from the loopback dashboard and passes validated in-run MCAP paths to Rerun without a shell.
+The `rerun` command must be on `PATH` when the dashboard starts. This launches Rerun; it does not embed a 3D canvas in the dashboard. Rerun reads the selected run's MCAP files and maps supported ROS 2 messages for visualization. The tool does not decode arbitrary custom messages, unpack point values, validate geometry, or overlay run telemetry. The launch endpoint accepts only a same-origin request from the loopback dashboard and passes validated in-run MCAP paths to Rerun without a shell.
 
 ### Compare LiDAR evidence across runs
 
-Select two runs in **Compare runs** to compare PointCloud2 message counts, mean and maximum serialized payload sizes, MCAP log-time rate, and maximum within-segment MCAP log-time gap. The comparison also reports whether messages were recorded on the conventional `/tf` or `/tf_static` topics. Collecting these measurements streams the selected MCAP PointCloud2 messages, so comparison can add disk I/O for large bags. Gaps and rates use MCAP log timestamps, not sensor header stamps. This phase does not deserialize CDR fields, inspect frame IDs or point contents, validate empty/malformed clouds, compare geometry, or apply pass/fail thresholds. TF topic presence is not proof that a required transform exists for every cloud.
+Select two runs in **Compare runs** to compare PointCloud2 message counts, mean and maximum serialized payload sizes, MCAP log-time rate, maximum within-segment gap, and decoded CDR layout checks (frame IDs, field bounds, empty/malformed envelopes, and data/row lengths). The comparison also reports whether messages were recorded on the conventional `/tf` or `/tf_static` topics. Collecting these measurements streams the selected MCAP PointCloud2 messages, so comparison can add disk I/O for large bags. Gaps and rates use MCAP log timestamps, not sensor header stamps. Point values and geometry are not decoded, no pass/fail threshold is applied, and TF topic presence is not proof that a required transform exists for every cloud.
 
 The **System model** page combines requested topics and recorded MCAP topics with literal topic references found in Behavior Tree XML and RViz configuration files. Point `--workspace` at the robot source tree and install the optional parser extra:
 
@@ -164,6 +166,8 @@ Keep the message's sensor timestamp (commonly `header.stamp`) distinct from bag 
 | `ros2-trace inspect PATH` | Print run manifest information; for a raw ROS 2 bag, delegate to `ros2 bag info`. |
 | `ros2-trace validate PATH [--sha256]` | Check manifest status, artifact presence and sizes; optionally hash inventoried files. |
 | `ros2-trace summarize PATH` | Report MCAP topics, message counts, and MCAP log-time bounds (requires the `mcap` extra). |
+| `ros2-trace analyze RUN` | Combine structural validation, topic summaries, and PointCloud2 layout evidence. |
+| `ros2-trace analyze RUN --ai` | Explicitly send minimized aggregate evidence to a configured AI provider for an explanation. |
 | `ros2-trace view PATH` | Open MCAP file(s) using `rerun`. |
 | `ros2-trace replay PATH` | Play a run or bag into the sourced ROS 2 graph. |
 | `ros2-trace compare LEFT RIGHT` | Compare capture metadata and artifact byte sizes. |
@@ -200,6 +204,10 @@ The dedicated [ROS middleware GitHub Actions workflow](.github/workflows/ros2-in
 `validate` is a read-only structural check. It does not parse MCAP records, verify topic counts, or establish message integrity. `--sha256` hashes the files in the saved artifact inventory (MCAP segments, rosbag metadata, and any inventoried sidecars/config) and can add substantial I/O for large runs.
 
 `summarize` uses the optional `mcap` Python package to report topics, per-topic message counts, and log-time bounds from MCAP summary indexes when available; files without indexes are scanned. Reported times are MCAP log times, not sensor timestamps or evidence that clocks are synchronized.
+
+`analyze RUN` combines artifact validation, topic summaries, and PointCloud2 CDR structure checks. Install the `mcap` extra first (`python -m pip install 'ros2-trace[mcap]'`). It reports field/data bounds, frame IDs, empty clouds, and malformed messages, but does not unpack point values, validate geometry, establish TF coverage, or score task quality. The analysis reads MCAP segments and may add disk I/O.
+
+AI explanations are disabled unless explicitly requested with `ros2-trace analyze RUN --ai`. Configure `ROS2_TRACE_AI_API_KEY` and optionally `ROS2_TRACE_AI_BASE_URL` first. Only aggregate counts and validation totals are sent; the request excludes recordings, paths, host data, run/robot labels, topic names, and frame IDs. The configured provider processes that aggregate payload under its own data-handling terms. AI output is explanatory guidance, not a correctness or safety decision. Do not enable it where external processing is prohibited.
 
 ## Safety and privacy
 

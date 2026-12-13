@@ -336,6 +336,13 @@ def test_lidar_comparison_reports_topic_metrics_and_tf_presence(monkeypatch) -> 
                     "max_intra_segment_log_time_gap_ns": 200_000_000
                     if baseline
                     else 150_000_000,
+                    "pointcloud_validation": {
+                        "decoded_message_count": 3 if baseline else 4,
+                        "malformed_message_count": 0 if baseline else 1,
+                        "issue_message_count": 0,
+                        "empty_cloud_count": 0,
+                        "geometry_validated": False,
+                    },
                 }
             ],
             "note": "MCAP log-time basis",
@@ -353,3 +360,5 @@ def test_lidar_comparison_reports_topic_metrics_and_tf_presence(monkeypatch) -> 
         "delta_right_minus_left": 20.0,
     }
     assert result["topics"][0]["metrics"]["message_count"]["delta_right_minus_left"] == 1
+    assert result["topics"][0]["validation"]["left"]["decoded_message_count"] == 3
+    assert result["topics"][0]["validation"]["right"]["malformed_message_count"] == 1
