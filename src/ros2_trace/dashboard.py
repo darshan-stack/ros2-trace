@@ -15,7 +15,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .core import TraceError, resolve_bag_path, summarize_mcap, validate_run
+from .core import TraceError, mcap_files, resolve_bag_path, summarize_mcap, validate_run
 from .system_map import build_system_map, live_ros_graph
 
 _SUMMARY_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
@@ -85,6 +85,38 @@ def _safe_run_path(root: Path, key: str) -> Path:
     if path.is_symlink() or not (path / "run.json").is_file():
         raise TraceError("Run manifest not found")
     return path
+
+
+class ViewerUnavailableError(TraceError):
+    """Raised when the optional Rerun viewer is not installed."""
+
+
+def _launch_rerun(run_path: Path) -> dict[str, int]:
+    viewer = shutil.which("rerun")
+    if viewer is None:
+        raise ViewerUnavailableError(
+            "Rerun is not on PATH. Install it with 'python -m pip install rerun-sdk'."
+        )
+    files_to_open = mcap_files(run_path)
+    resolved_run = run_path.resolve()
+    for file_path in files_to_open:
+        if file_path.is_symlink():
+            raise TraceError(f"MCAP segment is a symlink: {file_path.name}")
+        try:
+            file_path.resolve().relative_to(resolved_run)
+        except ValueError as exc:
+            raise TraceError("MCAP segment resolves outside the selected run") from exc
+    try:
+        process = subprocess.Popen(
+            [viewer, *(str(path) for path in files_to_open)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise TraceError(f"Could not start Rerun: {exc}") from exc
+    return {"pid": process.pid, "mcap_files": len(files_to_open)}
 
 
 def _checked_summary(run_path: Path) -> dict[str, Any]:
@@ -169,11 +201,17 @@ def _run_detail(run_path: Path) -> dict[str, Any]:
 
     expected = manifest.get("recording", {}).get("topics", [])
     observed: dict[str, int] = {}
+    observed_types: dict[str, set[str]] = {}
     if summary:
         combined: dict[str, int] = {}
         for file_summary in summary.get("files", []):
             for topic in file_summary.get("topics", []):
                 combined[topic["name"]] = combined.get(topic["name"], 0) + topic["message_count"]
+                observed_types.setdefault(topic["name"], set()).update(
+                    message_type
+                    for message_type in topic.get("message_types", [])
+                    if isinstance(message_type, str)
+                )
         observed = combined
     quality: list[dict[str, str]] = []
     if manifest.get("status") != "complete":
@@ -247,6 +285,11 @@ def _run_detail(run_path: Path) -> dict[str, Any]:
                 "name": topic,
                 "expected": topic in expected,
                 "message_count": count,
+                "message_types": sorted(observed_types.get(topic, set())),
+                "point_cloud": any(
+                    _is_point_cloud2_type(message_type)
+                    for message_type in observed_types.get(topic, set())
+                ),
                 "rate_hz": round(count / (duration / 1e9), 3)
                 if count is not None and duration and duration > 0
                 else None,
@@ -287,6 +330,12 @@ def _run_detail(run_path: Path) -> dict[str, Any]:
         "run_directory": str(run_path),
         "viewer_command": f"ros2-trace view {run_path}",
     }
+
+
+def _is_point_cloud2_type(message_type: str) -> bool:
+    normalized = message_type.strip().casefold().replace("::", "/")
+    normalized = normalized.replace("/msg/dds_/", "/").replace("/msg/", "/")
+    return normalized.rstrip("_") == "sensor_msgs/pointcloud2"
 
 
 def _preflight(requested_topics: list[str]) -> dict[str, Any]:
@@ -382,9 +431,12 @@ def serve_dashboard(
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def _is_loopback_host(self) -> bool:
             host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower()
-            if host not in {"127.0.0.1", "localhost"}:
+            return host in {"127.0.0.1", "localhost"}
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._is_loopback_host():
                 self._send(
                     403,
                     _json_bytes({"error": "Loopback Host header required"}),
@@ -545,6 +597,57 @@ def serve_dashboard(
                     self._send(
                         404, _json_bytes({"error": "Not found"}), "application/json; charset=utf-8"
                     )
+            except (TraceError, OSError, ValueError, json.JSONDecodeError) as exc:
+                self._send(400, _json_bytes({"error": str(exc)}), "application/json; charset=utf-8")
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._is_loopback_host():
+                self._send(
+                    403,
+                    _json_bytes({"error": "Loopback Host header required"}),
+                    "application/json; charset=utf-8",
+                )
+                return
+            host_header = self.headers.get("Host", "")
+            origin = urlparse(self.headers.get("Origin", ""))
+            if origin.scheme != "http" or origin.netloc.casefold() != host_header.casefold():
+                self._send(
+                    403,
+                    _json_bytes({"error": "Same-origin dashboard request required"}),
+                    "application/json; charset=utf-8",
+                )
+                return
+            if urlparse(self.path).path != "/api/viewer":
+                self._send(
+                    404, _json_bytes({"error": "Not found"}), "application/json; charset=utf-8"
+                )
+                return
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+            if content_type != "application/json":
+                self._send(
+                    415,
+                    _json_bytes({"error": "JSON request body required"}),
+                    "application/json; charset=utf-8",
+                )
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 2048:
+                    self._send(
+                        413,
+                        _json_bytes({"error": "Request body must be 1–2048 bytes"}),
+                        "application/json; charset=utf-8",
+                    )
+                    return
+                payload = json.loads(self.rfile.read(length))
+                key = payload.get("key") if isinstance(payload, dict) else None
+                if not isinstance(key, str) or len(key) > 512:
+                    raise ValueError("A valid selected-run key is required")
+                run_path = _safe_run_path(root, key)
+                result = _launch_rerun(run_path)
+                self._send(202, _json_bytes(result), "application/json; charset=utf-8")
+            except ViewerUnavailableError as exc:
+                self._send(503, _json_bytes({"error": str(exc)}), "application/json; charset=utf-8")
             except (TraceError, OSError, ValueError, json.JSONDecodeError) as exc:
                 self._send(400, _json_bytes({"error": str(exc)}), "application/json; charset=utf-8")
 

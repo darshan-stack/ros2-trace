@@ -1,5 +1,10 @@
 import json
+import multiprocessing
+import socket
+import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -152,3 +157,147 @@ def test_page_is_bundled_and_documents_local_read_only_scope() -> None:
     assert "LOCAL ONLY" in page
     assert "Compare runs" in page
     assert "Preflight" in page
+
+
+
+def test_pointcloud2_message_type_recognition() -> None:
+    assert dashboard._is_point_cloud2_type("sensor_msgs/msg/PointCloud2")
+    assert dashboard._is_point_cloud2_type("sensor_msgs/PointCloud2")
+    assert dashboard._is_point_cloud2_type("sensor_msgs::msg::dds_::PointCloud2_")
+    assert not dashboard._is_point_cloud2_type("sensor_msgs/msg/PointCloud")
+
+
+def test_run_detail_exposes_pointcloud_types_from_mcap_schema(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run = make_run(tmp_path, "run", "lidar-run", ["/lidar/points"])
+    monkeypatch.setattr(
+        dashboard,
+        "summarize_mcap",
+        lambda _path: {
+            "message_count": 4,
+            "log_time_start_ns": 100,
+            "log_time_end_ns": 200,
+            "files": [
+                {
+                    "topics": [
+                        {
+                            "name": "/lidar/points",
+                            "message_count": 4,
+                            "message_types": ["sensor_msgs/msg/PointCloud2"],
+                        }
+                    ]
+                }
+            ],
+        },
+    )
+
+    result = dashboard._run_detail(run)
+
+    assert result["topics"] == [
+        {
+            "name": "/lidar/points",
+            "expected": True,
+            "message_count": 4,
+            "message_types": ["sensor_msgs/msg/PointCloud2"],
+            "point_cloud": True,
+            "rate_hz": 40_000_000.0,
+        }
+    ]
+
+
+def test_launch_rerun_uses_selected_run_mcap_paths_without_a_shell(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run = make_run(tmp_path, "run", "lidar-run", ["/lidar/points"])
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        pid = 4321
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(dashboard.shutil, "which", lambda name: "/usr/bin/rerun")
+    monkeypatch.setattr(dashboard.subprocess, "Popen", fake_popen)
+
+    result = dashboard._launch_rerun(run)
+
+    assert result == {"pid": 4321, "mcap_files": 1}
+    assert captured["command"] == ["/usr/bin/rerun", str(run / "bag" / "segment.mcap")]
+    assert captured["kwargs"]["stdin"] == dashboard.subprocess.DEVNULL
+    assert captured["kwargs"]["stdout"] == dashboard.subprocess.DEVNULL
+    assert captured["kwargs"]["stderr"] == dashboard.subprocess.DEVNULL
+    assert "shell" not in captured["kwargs"]
+
+
+def test_launch_rerun_rejects_external_mcap_symlink(tmp_path: Path, monkeypatch) -> None:
+    run = make_run(tmp_path, "run", "lidar-run", [])
+    segment = run / "bag" / "segment.mcap"
+    outside = tmp_path / "outside.mcap"
+    outside.write_bytes(b"outside")
+    segment.unlink()
+    segment.symlink_to(outside)
+    monkeypatch.setattr(dashboard.shutil, "which", lambda name: "/usr/bin/rerun")
+
+    with pytest.raises(TraceError, match="symlink"):
+        dashboard._launch_rerun(run)
+
+
+def test_launch_rerun_reports_missing_optional_viewer(tmp_path: Path, monkeypatch) -> None:
+    run = make_run(tmp_path, "run", "lidar-run", [])
+    monkeypatch.setattr(dashboard.shutil, "which", lambda name: None)
+
+    with pytest.raises(dashboard.ViewerUnavailableError, match="rerun-sdk"):
+        dashboard._launch_rerun(run)
+
+
+def test_viewer_endpoint_enforces_origin_and_reports_missing_rerun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    make_run(tmp_path, "run", "lidar-run", ["/lidar/points"])
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = multiprocessing.Process(target=dashboard.serve_dashboard, args=(tmp_path, port))
+    server.start()
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                with urlopen(base_url, timeout=0.2):
+                    break
+            except OSError:
+                if not server.is_alive():
+                    pytest.fail("dashboard server exited before becoming ready")
+                time.sleep(0.02)
+        else:
+            pytest.fail("dashboard server did not become ready")
+
+        body = json.dumps({"key": "run"}).encode()
+        hostile = Request(
+            f"{base_url}/api/viewer",
+            data=body,
+            headers={"Origin": "http://attacker.invalid", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(hostile, timeout=2)
+        assert rejected.value.code == 403
+
+        allowed = Request(
+            f"{base_url}/api/viewer",
+            data=body,
+            headers={"Origin": base_url, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as unavailable:
+            urlopen(allowed, timeout=2)
+        assert unavailable.value.code == 503
+        assert "Rerun is not on PATH" in unavailable.value.read().decode()
+    finally:
+        server.terminate()
+        server.join(timeout=3)

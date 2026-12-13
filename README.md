@@ -120,6 +120,17 @@ ros2-trace dashboard runs --open-browser
 
 The server binds only to `127.0.0.1` (default port `8765`; use `--port` to change it). It reads manifests and artifacts in place; it does not start, stop, replay, modify, or upload runs. The Runs page supports search and status filtering; run details show structural validation, optional MCAP topic counts/rates, manifest context, telemetry, and the recorder log. MCAP summary reads are cached until a manifest or segment changes; if an MCAP lacks summary statistics, message counting may scan the full segment and add disk I/O. Preflight checks the sourced ROS environment, currently visible topics, MCAP plugin package visibility, and free disk space. Compare highlights topic/count/rate/log-time/configuration and artifact-size differences. Install `ros2-trace[mcap]` for message counts and rates; without it, structure checks still work but content-quality evidence is unavailable. Preflight requests `ros2 topic list -t` and `ros2 pkg prefix` only when the user runs checks. These are point-in-time observations, not claims of synchronized clocks or behavioral equivalence.
 
+### Open recorded LiDAR point clouds in Rerun
+
+With the `mcap` extra installed, run details include MCAP channel schema types. A topic with a recognized `sensor_msgs/msg/PointCloud2` schema is marked as a point-cloud topic. Select **Open run in Rerun** to open all MCAP segments from that run in the separately installed Rerun desktop viewer. Install both optional components in the Python environment used to run the dashboard:
+
+```bash
+python -m pip install -e '.[mcap]'
+python -m pip install rerun-sdk
+```
+
+The `rerun` command must be on `PATH` when the dashboard starts. This launches Rerun; it does not embed a 3D canvas in the dashboard. Rerun reads the selected run's MCAP files and maps supported ROS 2 messages for visualization. This first phase detects recorded topic types and opens runs. It does not decode arbitrary custom messages, validate point-cloud contents, overlay run telemetry, or compare point clouds across runs. The launch endpoint accepts only a same-origin request from the loopback dashboard and passes validated in-run MCAP paths to Rerun without a shell.
+
 The **System model** page combines requested topics and recorded MCAP topics with literal topic references found in Behavior Tree XML and RViz configuration files. Point `--workspace` at the robot source tree and install the optional parser extra:
 
 ```bash
