@@ -129,7 +129,11 @@ python -m pip install -e '.[mcap]'
 python -m pip install rerun-sdk
 ```
 
-The `rerun` command must be on `PATH` when the dashboard starts. This launches Rerun; it does not embed a 3D canvas in the dashboard. Rerun reads the selected run's MCAP files and maps supported ROS 2 messages for visualization. This first phase detects recorded topic types and opens runs. It does not decode arbitrary custom messages, validate point-cloud contents, overlay run telemetry, or compare point clouds across runs. The launch endpoint accepts only a same-origin request from the loopback dashboard and passes validated in-run MCAP paths to Rerun without a shell.
+The `rerun` command must be on `PATH` when the dashboard starts. This launches Rerun; it does not embed a 3D canvas in the dashboard. Rerun reads the selected run's MCAP files and maps supported ROS 2 messages for visualization. Phase 1 detects topic types and opens runs; Phase 2 adds the run-to-run metrics described below. The tool still does not decode arbitrary custom messages, validate point-cloud contents, or overlay run telemetry. The launch endpoint accepts only a same-origin request from the loopback dashboard and passes validated in-run MCAP paths to Rerun without a shell.
+
+### Compare LiDAR evidence across runs
+
+Select two runs in **Compare runs** to compare PointCloud2 message counts, mean and maximum serialized payload sizes, MCAP log-time rate, and maximum within-segment MCAP log-time gap. The comparison also reports whether messages were recorded on the conventional `/tf` or `/tf_static` topics. Collecting these measurements streams the selected MCAP PointCloud2 messages, so comparison can add disk I/O for large bags. Gaps and rates use MCAP log timestamps, not sensor header stamps. This phase does not deserialize CDR fields, inspect frame IDs or point contents, validate empty/malformed clouds, compare geometry, or apply pass/fail thresholds. TF topic presence is not proof that a required transform exists for every cloud.
 
 The **System model** page combines requested topics and recorded MCAP topics with literal topic references found in Behavior Tree XML and RViz configuration files. Point `--workspace` at the robot source tree and install the optional parser extra:
 

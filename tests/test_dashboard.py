@@ -301,3 +301,55 @@ def test_viewer_endpoint_enforces_origin_and_reports_missing_rerun(
     finally:
         server.terminate()
         server.join(timeout=3)
+
+
+
+def test_lidar_comparison_reports_topic_metrics_and_tf_presence(monkeypatch) -> None:
+    left = {
+        "run_directory": "/runs/baseline",
+        "topics": [
+            {"name": "/lidar/points", "point_cloud": True, "message_count": 3},
+            {"name": "/tf", "point_cloud": False, "message_count": 1},
+        ],
+    }
+    right = {
+        "run_directory": "/runs/candidate",
+        "topics": [
+            {"name": "/lidar/points", "point_cloud": True, "message_count": 4},
+            {"name": "/tf_static", "point_cloud": False, "message_count": 1},
+        ],
+    }
+
+    def summarize(path: Path):
+        baseline = path.name == "baseline"
+        return {
+            "topics": [
+                {
+                    "name": "/lidar/points",
+                    "message_count": 3 if baseline else 4,
+                    "mean_message_size_bytes": 100.0 if baseline else 120.0,
+                    "max_message_size_bytes": 150 if baseline else 180,
+                    "mcap_log_rate_hz": 10.0 if baseline else 12.0,
+                    "mean_intra_segment_log_time_gap_ns": 100_000_000.0
+                    if baseline
+                    else 80_000_000.0,
+                    "max_intra_segment_log_time_gap_ns": 200_000_000
+                    if baseline
+                    else 150_000_000,
+                }
+            ],
+            "note": "MCAP log-time basis",
+        }
+
+    monkeypatch.setattr(dashboard, "summarize_pointcloud_mcap", summarize)
+
+    result = dashboard._lidar_comparison(left, right)
+
+    assert result["tf_topics"] == {"left": ["/tf"], "right": ["/tf_static"]}
+    assert result["tf_available"] == {"left": True, "right": True}
+    assert result["topics"][0]["metrics"]["mean_message_size_bytes"] == {
+        "left": 100.0,
+        "right": 120.0,
+        "delta_right_minus_left": 20.0,
+    }
+    assert result["topics"][0]["metrics"]["message_count"]["delta_right_minus_left"] == 1
